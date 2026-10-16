@@ -376,6 +376,28 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         std::printf("  fused GR multi max-T differs from single-token calls\n");
         ++bad;
     }
+    // the smaller launches too: 1..6 tokens have their own instantiations (and opt-in kernels, STRATA_GR_DOWN_PF)
+    {
+        int tbad = 0;
+        for (int tt = 1; tt < T; ++tt) {
+            check(cudaMemsetAsync(d_r_out, 0xff, r.size() * sizeof(float), stream), "multi T poison R_out");
+            check(cudaMemsetAsync(d_lo, 0xff, (size_t) T * LR * sizeof(float), stream), "multi T poison lo");
+            check(cudaMemsetAsync(d_rs, 0xff, (size_t) T * HC * sizeof(float), stream), "multi T poison rs");
+            check(cudaMemsetAsync(d_inj_out, 0xff, (size_t) T * HC * sizeof(float), stream), "multi T poison inject");
+            check(cudaMemsetAsync(d_mixed, 0xff, (size_t) T * N * sizeof(float), stream), "multi T poison mixed");
+            fused_gr_read_multi(args.data(), tt, d_xn, stream);
+            check(cudaStreamSynchronize(stream), "multi T sync");
+            const Snapshot part = snapshot();
+            for (int t = 0; t < tt; ++t) fused_gr_read(args[t], stream);
+            check(cudaStreamSynchronize(stream), "single T reference sync");
+            if (!same(part, snapshot())) {
+                std::printf("  fused GR multi T=%d differs from single-token calls\n", tt);
+                ++tbad;
+            }
+        }
+        std::printf("  fused GR multi T 1..%d against single-token calls %s\n", T - 1, tbad == 0 ? "pass" : "FAIL");
+        bad += tbad;
+    }
 
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
