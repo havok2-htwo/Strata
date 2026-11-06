@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/core/conversation_alloc.hpp"
 #include "strata/core/progress.hpp"
 
 #include <algorithm>
@@ -81,7 +82,9 @@ public:
                 const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
                 Segment segment;
                 segment.reserve(segment_capacity(count, previous, growing, held));
-                if (value) segment.resize(count, *value);
+                // STRATA_CONV_MMAP: a fresh mapping is zero already (conversation_alloc.hpp); filling it with zeros
+                // would touch every page once before the capture writes it again
+                if (value && !(*value == 0 && conversation_mmap_block(segment.capacity()))) segment.resize(count, *value);
                 else segment.resize(count);
                 segments_.push_back(std::move(segment));
                 size_ += count;
@@ -130,15 +133,11 @@ public:
     }
 
 private:
-    // value-initializes only when asked (resize's explicit fill value): resize_for_overwrite leaves the bytes alone
-    template<class T> struct DefaultInit : std::allocator<T> {
-        template<class U> struct rebind { using other = DefaultInit<U>; };
-        DefaultInit() = default;
-        template<class U> DefaultInit(const DefaultInit<U>&) noexcept {}
-        template<class U> void construct(U* p) { ::new ((void*) p) U; }
-        template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
-    };
-    using Segment = std::vector<uint8_t, DefaultInit<uint8_t>>;
+    // STRATA_CONV_MMAP=1: each segment of at least 64 KiB is its own mapping and goes back to the kernel when it is
+    // freed (conversation_alloc.hpp, #3115).  Without it: operator new, as before.  ValueInit off: value-initializes
+    // only when asked (resize's explicit fill value, skipped for a fresh mapping, which is zero already);
+    // resize_for_overwrite leaves the bytes alone.
+    using Segment = std::vector<uint8_t, ConversationAllocator<uint8_t, false>>;
     // A fresh capture allocates exactly its payload. Later appends reserve
     // geometrically growing segments, bounded by 16 MiB. Small chat turns then
     // extend the final allocation instead of adding one transfer per turn.
@@ -146,10 +145,12 @@ private:
     // the append (at least 64 KiB): a parked conversation carries it in every
     // K/V buffer, and at up to 16 MiB each it came to 0.4-0.5 GB of a ~1 GB
     // conversation (Qwen3.8-Flash-Next), counted against the cache's budget.
+    // STRATA_CONV_MMAP: a mapped segment's capacity is its whole pages (conversation_alloc_capacity), so the spare
+    // bytes of its last page serve the next append and bytes() counts what is resident; without it, unchanged.
     static size_t segment_capacity(size_t count, size_t previous, bool growing, size_t held) {
-        if (!growing) return count;
+        if (!growing) return conversation_alloc_capacity(count);
         const size_t geometric = std::min(segment_bytes, std::max<size_t>(65536, std::min(previous, segment_bytes/2)*2));
-        return std::max(count, std::min(geometric, std::max<size_t>(65536, held / 8)));
+        return conversation_alloc_capacity(std::max(count, std::min(geometric, std::max<size_t>(65536, held / 8))));
     }
     static bool add(size_t& n, size_t extra) {
         if (extra > SIZE_MAX - n) return false;

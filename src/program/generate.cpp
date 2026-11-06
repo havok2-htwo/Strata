@@ -12042,6 +12042,10 @@ int main(int argc, char** argv) {
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
         };
+        if (strata::core::conversation_mmap_enabled())
+            std::fprintf(stderr, "strata serve: STRATA_CONV_MMAP: parked K/V segments and checkpoint state of 64 KiB "
+                                 "or more are mapped one by one and unmapped when freed (an eviction returns its RAM "
+                                 "to the kernel at once)\n");
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
         // STRATA_PARK_ASYNC: set by the request around its park - the live checkpoints it drops right after (they move
@@ -12187,10 +12191,15 @@ int main(int argc, char** argv) {
                 // though every parked conversation could give its RAM back - and refusing here throws
                 // away the whole prompt read that produced this snapshot (measured: 270k tokens, 96 s).
                 // Evict the least recently active parked conversations until it fits, or until none are
-                // left.  Each ConversationBuffer is a list of 16 MiB segments, each segment its own
-                // allocation, so an evicted entry is back with the kernel before the next check reads
-                // /proc/meminfo; no waiting is needed.  slots() bounds the loop, and the two lines
-                // below say what it did either way.  The reading is the guard's (MemAvailable, the cgroup
+                // left.  Whether an eviction raises the next reading depends on the allocator (#3115,
+                // conversation_alloc.hpp; ConversationCache::evict_oldest): by default the segments and
+                // checkpoint vectors come from malloc, and glibc keeps what an eviction frees in its arenas
+                // (any size: a free arena chunk is used before the mmap threshold is looked at), so the RSS and
+                // the reading stay where they were and the loop can empty the cache and still refuse - measured
+                // on the production host.  With STRATA_CONV_MMAP=1 each allocation of at least 64 KiB is its own
+                // mapping, unmapped on eviction, so an evicted entry is back with the kernel before the next
+                // check reads /proc/meminfo; no waiting is needed.  slots() bounds the loop, and the two
+                // lines below say what it did either way.  The reading is the guard's (MemAvailable, the cgroup
                 // limits above the engine, --memory-limit-mib); `mem` keeps the last one for the refusal line.
                 size_t evicted = 0;
                 std::optional<strata::core::HostMemoryReading> mem;

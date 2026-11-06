@@ -317,7 +317,7 @@ void full_session(int fmt, int mode, int experts) {
     }
     check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore A after stage images");
     check(conversation_checkpoint_restore(a.checkpoints[0],ss,g,err),"restore early running checkpoint");
-    std::vector<uint8_t> spare(sizes.dead);
+    ConversationBytes spare(sizes.dead);
     cuda_check(DPCT_CHECK_ERROR(
         dpct::get_in_order_queue()
             .memcpy(spare.data(), main.state.idx_pooled, sizes.dead)

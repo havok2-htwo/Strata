@@ -192,6 +192,13 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
+  # STRATA_CONV_MMAP (conversation_alloc.hpp): with the switch (the test sets it) and without
+  find_package(Threads REQUIRED)
+  add_executable(conversation_alloc_test src/core/conversation_alloc_test.cpp)
+  target_include_directories(conversation_alloc_test PRIVATE include)
+  target_link_libraries(conversation_alloc_test PRIVATE Threads::Threads)
+  add_test(NAME conversation_alloc_test COMMAND conversation_alloc_test)
+  add_test(NAME conversation_alloc_test_off COMMAND conversation_alloc_test --off)
 endif()
 
 if(STRATA_HIP_GFX906)

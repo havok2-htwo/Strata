@@ -24,7 +24,9 @@ struct ConversationImageKey {
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
-    std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
+    // the running state: ConversationBytes is std::vector<uint8_t> with the parked state's allocator (STRATA_CONV_MMAP,
+    // conversation_alloc.hpp); the gdn recurrence alone is ~30 MB a stage
+    ConversationBytes gdn, ple, tails, dead, block_pos;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     // STRATA_CKPT_VRAM_SLOTS: the tag of the device copy of `gdn` (0: none).  Set by conversation_checkpoint_save, the
     // only writer of a checkpoint's GDN bytes besides a whole copy (which keeps them equal, so it keeps the tag).
@@ -402,9 +404,15 @@ public:
 
     // The parked conversation that has gone unused the longest.  This is make_room()'s loop body, so
     // the parking path can also free RAM one entry at a time on demand (see the physical-RAM admission
-    // gate in generate.cpp).  A ConversationBuffer is a list of 16 MiB segments and each segment is its
-    // own allocation, far above glibc's mmap threshold, so dropping an entry returns the whole footprint
-    // to the kernel at once - the next admission check reads it back from /proc/meminfo.
+    // gate in generate.cpp).  A ConversationBuffer is a list of segments of up to 16 MiB, each its own
+    // allocation, and a checkpoint's running state is a few vectors of up to ~30 MB.  Freeing them does NOT
+    // by itself give the memory back to the kernel (#3115, conversation_alloc.hpp): glibc serves any request
+    // from a free arena chunk before it looks at its mmap threshold, so once the arenas hold freed snapshots
+    // the 16 MiB segments are carved from them too (with the default dynamic threshold they are anyway, after
+    // the first free), and a thread arena keeps the freed chunks resident.  The RSS - and the MemAvailable /
+    // cgroup reading the physical-RAM gate takes next - then stays where it was.  With STRATA_CONV_MMAP=1
+    // every such allocation of at least 64 KiB is its own mapping, munmap'ed here, and the memory is back with
+    // the kernel when this returns; the small rest (under 64 KiB a buffer) stays with malloc.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
     bool evict_oldest() {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
