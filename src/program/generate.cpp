@@ -427,6 +427,17 @@ bool slot_copy_batchsync_env() {
     }();
     return on;
 }
+// STRATA_GATE_EVICT=1 (default off; #3115): the physical-RAM gate evicts with a stop rule (gate_evict_to_fit,
+// strata/core/conversation_memory.hpp): nothing when evicting all that can go could not cover the need, and no more
+// once two evictions in a row did not raise the reading by half their size (the allocator keeps what they freed -
+// plain malloc; STRATA_CONV_MMAP returns it).  Off: the gate as before
+bool gate_evict_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GATE_EVICT");
+        return v && v[0] != '0';
+    }();
+    return on;
+}
 
 // perf-review D-4: the lent slots are refilled with queued copies and one wait; STRATA_REFILL_BLOCKING=1 waits on each
 // A file-backed arena on AMD (STRATA_ARENA_MMAP; the engine raises ROCclr's pin-in-place threshold, see main): an
@@ -1511,6 +1522,24 @@ struct GpuStage {
 static std::string ram_note(const std::optional<strata::core::HostMemoryReading>& mem) {
     if (!mem) return "RAM telemetry unavailable";
     return std::to_string(mem->available >> 20) + " MiB available, source " + strata::core::memory_source_name(mem->source);
+}
+
+// STRATA_GATE_EVICT: why a gate's eviction loop stopped short (gate_evict_to_fit); "" when it did not.  The caller
+// prefixes it and prints its own refusal line after it, as without the switch
+static std::string gate_evict_note(const strata::core::GateEvictOutcome& r, size_t evictable_left, size_t parked) {
+    if (r.admitted || (!r.stalled && !r.hopeless)) return std::string();
+    char buf[320];
+    if (r.stalled)
+        std::snprintf(buf, sizeof buf, "STRATA_GATE_EVICT: stopped evicting after %zu (2 in a row did not raise the "
+                      "available RAM by half their size: the allocator keeps the memory; %llu MiB evicted, available "
+                      "rose %lld MiB, %zu still parked)", r.evicted, (unsigned long long) (r.freed >> 20),
+                      (long long) (r.rose() / (1 << 20)), parked);
+    else
+        std::snprintf(buf, sizeof buf, "STRATA_GATE_EVICT: stopped evicting after %zu (the evictable rest, %zu MiB, "
+                      "cannot cover the need; %llu MiB evicted, available rose %lld MiB, %zu still parked)", r.evicted,
+                      evictable_left >> 20, (unsigned long long) (r.freed >> 20), (long long) (r.rose() / (1 << 20)),
+                      parked);
+    return buf;
 }
 
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
@@ -12046,6 +12075,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: STRATA_CONV_MMAP: parked K/V segments and checkpoint state of 64 KiB "
                                  "or more are mapped one by one and unmapped when freed (an eviction returns its RAM "
                                  "to the kernel at once)\n");
+        if (gate_evict_env())
+            std::fprintf(stderr, "strata serve: STRATA_GATE_EVICT: the physical-RAM gate evicts only what can help and "
+                                 "stops after 2 evictions in a row that did not raise the available RAM by half their "
+                                 "size\n");
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
         // STRATA_PARK_ASYNC: set by the request around its park - the live checkpoints it drops right after (they move
@@ -12208,10 +12241,32 @@ int main(int argc, char** argv) {
                     return strata::core::conversation_memory_admit(
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
-                while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
-                       conversations.evict_oldest())
-                    ++evicted;
-                if (!admit()) {
+                // STRATA_GATE_EVICT: the same eviction order, but none that cannot help and none after two in a row
+                // that gave nothing back (gate_evict_to_fit); its own line says why it stopped, the refusal follows
+                bool admitted = false;
+                if (gate_evict_env()) {
+                    const auto r = strata::core::gate_evict_to_fit(
+                        [&]() -> std::optional<uint64_t> {
+                            mem = strata::core::sample_host_memory();
+                            return mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                        },
+                        [&]() -> std::optional<uint64_t> {
+                            const auto b = conversations.oldest_evictable_bytes();
+                            return b ? std::optional<uint64_t>(*b) : std::nullopt;
+                        },
+                        [&] { return conversations.evict_oldest(); }, conversations.evictable_bytes(), additional, floor,
+                        conversations.slots());
+                    evicted = r.evicted;
+                    admitted = r.admitted;
+                    const std::string note = gate_evict_note(r, conversations.evictable_bytes(), conversations.size());
+                    if (!note.empty()) std::fprintf(stderr, "strata serve: conversation cache: %s\n", note.c_str());
+                } else {
+                    while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
+                           conversations.evict_oldest())
+                        ++evicted;
+                    admitted = admit();
+                }
+                if (!admitted) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size());

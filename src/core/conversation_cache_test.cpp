@@ -162,8 +162,16 @@ int main() {
         pinned.checkpoints.back().gdn.resize(64, 1);
         cache.put(std::move(pinned));
         cache.put(image({9, 8, 7}));
+        // STRATA_GATE_EVICT's view of the same choice: the pinned entry counts for nothing, the next victim is the
+        // unpinned one evict_oldest() takes
+        const size_t unpinned = image({9, 8, 7}).bytes();
+        check(cache.evictable_bytes() == unpinned, "evictable_bytes counts the unpinned entries only");
+        check(cache.oldest_evictable_bytes() == std::optional<size_t>(unpinned),
+              "oldest_evictable_bytes is the entry evict_oldest takes (past the older pinned one)");
         check(cache.evict_oldest() && cache.size() == 1, "the oldest unpinned conversation went (the pinned one is older)");
         check(!cache.evict_oldest() && cache.size() == 1, "only a pinned one is left: nothing more can go");
+        check(cache.evictable_bytes() == 0 && !cache.oldest_evictable_bytes(),
+              "only a pinned one is left: nothing evictable, no victim");
         // #879: after non-finite logits every parked conversation goes, the pinned one too
         cache.put(image({4, 5, 6}));
         std::vector<ConversationKv> kv(1);
@@ -512,7 +520,12 @@ int main() {
         two.guard(m2.serial);
         check(!two.put(image({9, 9, 9})) && two.guard_blocked() && two.size() == 2 && two.evictions() == 0,
               "no slot beside the donor and the pinned document: refused before evicting anything");
+        // STRATA_GATE_EVICT: neither the guarded donor nor the pinned document is evictable
+        check(two.evictable_bytes() == 0 && !two.oldest_evictable_bytes(), "guarded donor and pin: nothing evictable");
         two.unguard();
+        check(two.evictable_bytes() == two.find(m2.serial)->bytes() &&
+                  two.oldest_evictable_bytes() == std::optional<size_t>(two.find(m2.serial)->bytes()),
+              "unguarded, the donor is the next victim");
         // a match that reaches the pinned prefix is taken, not borrowed: one conversation keeps holding the pin
         const auto on_pin = two.best(std::vector<int64_t>{1, 2, 3, 4, 5, 6, 77}, {}, true);
         check(on_pin.tokens == 6 && !on_pin.live && !two.borrows(on_pin), "a pinned prefix is taken, not borrowed");

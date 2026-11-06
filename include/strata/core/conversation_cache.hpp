@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -424,6 +425,20 @@ public:
             return true;
         }
         return false;
+    }
+    // STRATA_GATE_EVICT (conversation_memory.hpp, gate_evict_to_fit): what the physical-RAM gates could get back.
+    // The accounted bytes of every entry evict_oldest() may take (all but the pinned ones and the guarded donor), and
+    // of the one it takes next (nullopt: none can go).
+    size_t evictable_bytes() const {
+        size_t n = 0;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+        return n;
+    }
+    std::optional<size_t> oldest_evictable_bytes() const {
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
+        return std::nullopt;
     }
 
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
