@@ -7533,6 +7533,35 @@ class BadBody(Exception):
         self.status = status
 
 
+class ProgressWriter:
+    """The SSE stream's wfile under STREAM_WRITE_TIMEOUT_S (#4271).  socket.sendall's timeout bounds the WHOLE write
+    (Python 3.5+), so one large event (a Responses `response.completed`, a released tool argument, a long held-back
+    text) to a client that is slow but still reading failed as a timeout after STREAM_WRITE_TIMEOUT_S.  send() in a
+    loop restarts the limit with every piece that goes out: only a write that makes no progress for that long fails
+    (TimeoutError, an OSError: the stream loops treat it as a disconnect)."""
+
+    closed = False
+
+    def __init__(self, sock):
+        self._sock = sock
+
+    def write(self, data) -> int:
+        view = memoryview(data).cast("B")
+        sent = 0
+        while sent < len(view):
+            sent += self._sock.send(view[sent:])     # waits at most the socket's timeout for room, sends a part
+        return sent
+
+    def writable(self) -> bool:
+        return True
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
@@ -8572,6 +8601,7 @@ def make_handler(svc: Service):
             if STREAM_WRITE_TIMEOUT_S > 0:
                 try:
                     self.connection.settimeout(STREAM_WRITE_TIMEOUT_S)     # (#4271) a stuck write ends as OSError: disconnected
+                    self.wfile = ProgressWriter(self.connection)          # ... a slow one that still reads does not
                 except OSError:
                     pass
 
