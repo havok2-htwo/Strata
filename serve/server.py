@@ -1150,6 +1150,7 @@ class StrataEngine:
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
     standing = 0                         # new requests standing back while an image request has the engine (/v1/load)
+    image_line = ()                      # (the started engine's own list, made with slot_cv; one never started has none)
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
     _yielded = _RequestOwned()
