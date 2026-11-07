@@ -17965,20 +17965,25 @@ int main(int argc, char** argv) {
                     }
                     // STRATA_SLOT_CHAIN_REUSE: the slot's shorter chain checkpoints come along too (copies: the slot
                     // keeps its chain, its own checkpoints and its image for the conversation it holds, which is parked
-                    // when the slot is overwritten, as without the switch), so the main session's checkpoints hold the
-                    // conversation's root as after a read from 0
+                    // when the slot is overwritten, as without the switch), ahead of the others, so the main session's
+                    // checkpoints start with the conversation's root as after a read from 0 (index 0 is the root the
+                    // retention policy pins, conv_cache.hpp)
                     if (slot_ck_chain) {
                         const BSlot& sl = bs[(size_t) slot_source];
                         const int at = (int) (slot_ck - sl.chain.data());
                         auto starts = [&](const ConvCheckpoint& c) { return starts_with(c.ids, c.imgs); };
                         try {
+                            std::vector<ConvCheckpoint> along;
                             for (size_t i : sch::chain_along(sl.chain, sl.ids, stages.size(), at, starts))
                                 if (std::none_of(checks.begin(), checks.end(),
                                                  [&](const ConvCheckpoint& k) { return k.ids == sl.chain[i].ids; }))
-                                    checks.push_back(sl.chain[i]);
+                                    along.push_back(sl.chain[i]);
+                            checks.reserve(checks.size() + along.size());   // (the insert below then allocates nothing)
+                            checks.insert(checks.begin(), std::make_move_iterator(along.begin()),
+                                          std::make_move_iterator(along.end()));
                         } catch (const std::bad_alloc&) {
-                            std::fprintf(stderr, "strata batch: slot %d: its shorter chain checkpoints were not all "
-                                                 "copied (out of memory); the rest are skipped\n", slot_source);
+                            std::fprintf(stderr, "strata batch: slot %d: its shorter chain checkpoints were not copied "
+                                                 "(out of memory); they are skipped\n", slot_source);
                         }
                     }
                     if (slot_ck != nullptr) {
