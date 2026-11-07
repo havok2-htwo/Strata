@@ -1189,18 +1189,21 @@ class WaitEntry(list):
     request]` as before (plen: its length, or with STRATA_ADMIT_BY_NEW the estimate of its new tokens; new: ordered by
     STRATA_ADMIT_SHORT_FIRST; prompt and request: for STRATA_COALESCE_PREFILL), with the named fields beside it that
     only our switches use, so they can not shadow one another: `total` (its length, /v1/load), `ids` (its tokens,
-    STRATA_YIELD_SHORT) and `held` (the cached new-token count, see StrataEngine._entry_new).  Compared by identity
-    (`entry in wait_lens` never compares the prompts)."""
-    __slots__ = ("total", "ids", "held")
+    STRATA_YIELD_SHORT), `held` (the cached new-token count, see StrataEngine._entry_new) and `unadmitted` (back from
+    waiting for a slot: /v1/load counts it in `admitting` already).  Compared by identity (`entry in wait_lens` never
+    compares the prompts)."""
+    __slots__ = ("total", "ids", "held", "unadmitted")
     __eq__ = object.__eq__
     __ne__ = object.__ne__
     __hash__ = object.__hash__
 
-    def __init__(self, plen, arrival, new=False, prompt=None, request=None, *, total=None, ids=None):
+    def __init__(self, plen, arrival, new=False, prompt=None, request=None, *, total=None, ids=None,
+                 unadmitted=False):
         super().__init__((plen, arrival, new, prompt, request))
         self.total = plen if total is None else int(total)
         self.ids = ids
         self.held = None
+        self.unadmitted = bool(unadmitted)
 
     plen = property(lambda self: self[0])
     arrival = property(lambda self: self[1])
@@ -2223,7 +2226,7 @@ class StrataEngine:
         def stands_back():                              # (the caller holds slot_cv)
             return (new or unadmitted) and bool(self.image_line) and getattr(cancel, "_strata_preslot", None) is None
         entry = WaitEntry(plen, time.monotonic() if since is None else float(since), new, prompt, cancel,
-                          total=total, ids=ids if YIELD_SHORT > 0 else None)
+                          total=total, ids=ids if YIELD_SHORT > 0 else None, unadmitted=unadmitted)
 
         def may_go():                                   # (the caller holds slot_cv)
             go = (counted or quiet) and (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1)
@@ -2414,8 +2417,8 @@ class StrataEngine:
             for e in self.wait_lens:                    # [plen, arrival, new, prompt, request] (see _take_control)
                 if len(e) > 4 and getattr(e[4], "_strata_preslot", None) is not None:
                     coalesced += 1
-                elif not (len(e) > 2 and e[2]):
-                    resuming += 1
+                elif not (len(e) > 2 and e[2]) or getattr(e, "unadmitted", False):
+                    resuming += 1                       # (back from a slot wait: in `admitting`, also when new=True)
             c = {"slots_busy": sum(1 for b in self.slot_busy if b),
                  "waiting": max(0, int(self.waiting) - coalesced - resuming),
                  "admitting": int(self.admitting), "resuming": resuming, "coalesced": coalesced,

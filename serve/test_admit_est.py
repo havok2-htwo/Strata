@@ -235,9 +235,11 @@ class SlotsBusy(unittest.TestCase):
                     until(lambda: len(e.wait_lens) == 2, 5)
                     with e.slot_cv:
                         ents = [(x[0], x[1], x[2], x.total) for x in e.wait_lens]
+                    c = e.load_counts()                 # /v1/load: each counted once (in `admitting`)
                 finally:
                     e.ctl.release()
                 self.assertEqual(len(ents), 2, ents)
+                self.assertEqual((c["waiting"], c["admitting"], c["resuming"]), (0, 2, 2), c)
                 ents.sort(key=lambda x: x[1])
                 cold, fu = ents
                 self.assertEqual((cold[0], cold[3]), (11000, 11000))
