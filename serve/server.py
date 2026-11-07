@@ -344,6 +344,34 @@ def _timeout_env(name: str, default: float) -> float | None:
     return None if v <= 0 else v
 
 
+def positive_float(value) -> float:
+    """A finite number above 0, else 0.0 (a bad env value or file entry is "not set", never nan or inf)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) and v > 0 else 0.0
+
+
+def load_peak_key(cfg: dict) -> str:
+    """GET /v1/load: what a load peak was measured with - the engine, its arguments and environment, the slots and the
+    cards.  A peak measured with another engine or config (production.json pointed elsewhere) is not this one's 100 %."""
+    keep = {k: cfg.get(k) for k in ("exe", "args", "env", "parallel", "gpu", "layer_split")}
+    return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def read_load_peak(path, key: str | None) -> float:
+    """The peak a file keeps, 0.0 when there is none: unreadable, not a number above 0, or measured with another
+    config (a file without "config" - one written by hand - is taken)."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        peak = positive_float(d["peak_tok_s"])
+        other = d.get("config") not in (None, key)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return 0.0
+    return 0.0 if other else peak
+
+
 # #1317 part 2: the quick watchdog for a FROZEN engine.  engine_silence_s (above) is generous on purpose: a slow PC reads a
 # prompt chunk for minutes without a line.  But an engine that prints nothing for ENGINE_STALL_S and also uses no CPU time and
 # moves no bytes of I/O in that time is not slow, it is idle or frozen (a deadlock in a CUDA call, a driver stall, a lost
@@ -2208,6 +2236,26 @@ class StrataEngine:
             return None
         return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
                                            e[1]))
+
+    def load_counts(self) -> dict:
+        """GET /v1/load: the admission state in one read - slots taken (a reserved, coalesced or ending one included),
+        new requests waiting for the control lines, requests waiting for a slot, and the waiting entries that are
+        already in (`resuming`: a read that gave way, a request back from a slot to the solo path (SOLO_AGAIN), one
+        that found its slot and goes on; `coalesced`: a STRATA_COALESCE_PREFILL follower whose prompt a request
+        before it read into its slot) - those run, they are not in line for room."""
+        cv = self.__dict__.get("slot_cv")
+        if cv is None:                                  # never started
+            return {"slots_busy": 0, "waiting": 0, "admitting": 0, "resuming": 0, "coalesced": 0}
+        with cv:
+            coalesced = resuming = 0
+            for e in self.wait_lens:                    # [plen, arrival, new, prompt, request] (see _take_control)
+                if len(e) > 4 and getattr(e[4], "_strata_preslot", None) is not None:
+                    coalesced += 1
+                elif not (len(e) > 2 and e[2]):
+                    resuming += 1
+            return {"slots_busy": sum(1 for b in self.slot_busy if b),
+                    "waiting": max(0, int(self.waiting) - coalesced - resuming),
+                    "admitting": int(self.admitting), "resuming": resuming, "coalesced": coalesced}
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
@@ -4846,6 +4894,9 @@ class Service:
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
+        self.load_peak = 0.0                             # GET /v1/load: the highest SUSTAINED tok/s (the 100 % mark)
+        self.load_peak_path = None                       # ... kept here between runs (set from the run config)
+        self._load_peak_saved = (0.0, 0.0)               # (value, time) of the last write
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -5581,7 +5632,7 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
-            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
+            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._load_sample(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
@@ -5590,6 +5641,103 @@ class Service:
                 # #1317: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt chunk on a
                 # slow card keeps the GPU at work while the host thread sleeps)
                 self.engine.gpu_busy = lambda: (self.telemetry.snapshot()["now"].get("gpu_util") or 0) >= 10
+
+    LOAD_PEAK_SAVE_S = 60.0     # the peak file is written at most this often, and only when the peak rose by 2 %
+    LOAD_SUSTAIN_S = 10.0       # the 100 % mark: the highest token rate HELD this long (a 1-s figure can be a burst)
+    LOAD_NOW_S = 3.0            # load_pct's tok/s: the same count over the last few seconds
+    tokens_out = 0              # every token a request got, all requests together (_note adds them)
+    load_peak_key = None        # what the peak was measured with (main(): the run config's engine keys)
+    load_rate = None            # the counted tok/s over LOAD_NOW_S (None: no telemetry sample yet)
+
+    def _load_sample(self) -> float:
+        """The telemetry calls this once a second: returns the live tok/s (the Monitor's series, as before) and raises
+        the load peak from the token count over the last LOAD_SUSTAIN_S - only while at least half the slots decoded
+        the whole time (one request's speed is not the server's capacity), so a burst a stalled consumer reads at once
+        is spread over the window instead of being taken as a rate."""
+        now = time.time()
+        with self.status_lock:
+            out = self.tokens_out
+            many = [st for st, _ in self.live_reqs.values()] or [self.status]
+            dec = sum(1 for st in many if st.get("busy") and st.get("first_token"))
+            win = self.__dict__.setdefault("_load_win", collections.deque())
+            win.append((now, out, dec))
+            while now - win[0][0] > self.LOAD_SUSTAIN_S + 0.5:
+                win.popleft()
+            recent = next((w for w in win if now - w[0] <= self.LOAD_NOW_S + 0.5), win[-1])
+            self.load_rate = (out - recent[1]) / (now - recent[0]) if now - recent[0] >= 1.0 else self.load_rate
+            span = now - win[0][0]
+            need = max(1, (int(getattr(self.engine, "batch", 0) or 0) + 1) // 2)
+            sustained = (out - win[0][1]) / span if span >= self.LOAD_SUSTAIN_S - 1.5 and \
+                min(w[2] for w in win) >= need else 0.0
+        if sustained > self.load_peak:
+            self.load_peak = sustained
+        saved, at = self._load_peak_saved
+        if self.load_peak_path and self.load_peak > saved * 1.02 and now - at >= self.LOAD_PEAK_SAVE_S:
+            self._save_load_peak(now)       # (checked every second: a rise inside the 60 s is written later, not lost)
+        return self._tok_s()
+
+    def _save_load_peak(self, now: float) -> None:
+        path = Path(self.load_peak_path)
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)      # (STRATA_LOAD_PEAK_FILE may name a new folder)
+            tmp.write_text(json.dumps({"peak_tok_s": round(self.load_peak, 1), "at": round(now),
+                                       "config": self.load_peak_key}))
+            os.replace(tmp, path)           # whole or not at all: a stop during the write must not leave half a file
+        except OSError:
+            pass
+        self._load_peak_saved = (self.load_peak, now)
+
+    def load_view(self) -> dict:
+        """GET /v1/load: how busy the server is, for clients that can hold back work that is not urgent.
+        `load_pct` is the larger of two shares: the counted tok/s against the highest rate held for LOAD_SUSTAIN_S with
+        half the slots or more decoding (or STRATA_LOAD_REF_TOK_S; none known yet: not used), and the slots taken
+        against all slots - all of them while an image request has, or waits for, the engine alone (nothing new is
+        admitted then).  `level`: idle < 25 %, low < 50 %, busy < 80 %, saturated from there.  `slots.waiting`: the
+        requests that wait - for the control lines, for a slot, behind an image request, or before they are
+        registered - each counted once; `would_wait`: a new request would wait now."""
+        ref = positive_float(os.environ.get("STRATA_LOAD_REF_TOK_S"))
+        rate = self._tok_s()
+        e = self.engine
+        par = int(getattr(e, "batch", 0) or 0)
+        total = par or 1
+        with self.status_lock:
+            live = [dict(st) for st, _ in self.live_reqs.values()] or ([dict(self.status)] if self.status.get("busy") else [])
+            before = int(self.status.get("queued") or 0)         # not registered yet: the single turn, a model load
+        # (looked up on the class: ReplicaEngine would hand a GET thread replica 0's; it sums `waiting` itself)
+        c = e.load_counts() if par and hasattr(type(e), "load_counts") else \
+            {"waiting": int(getattr(e, "waiting", 0) or 0)}
+        image_line, slots_busy = int(c.get("image_line", 0)), int(c.get("slots_busy", 0))
+        exclusive = image_line > 0
+        # registered requests that wait (each is in live_reqs from before engine.generate, first_token None): for the
+        # control lines, for a slot, standing back, the image requests behind the first - and the first one too while
+        # the slots before it still decode (it takes the engine only once every slot is free)
+        queued = (int(c.get("waiting", 0)) + int(c.get("admitting", 0)) + int(c.get("standing", 0)) +
+                  max(0, image_line - 1) + int(exclusive and slots_busy > 0))
+        running = min(total, max(0, len(live) - queued))         # in a slot, or the one on the solo path
+        decoding = min(running, sum(1 for st in live if st.get("first_token")))
+        taken = max(running, min(total, slots_busy))           # (a reserved or ending slot is taken too)
+        free = 0 if exclusive else max(0, total - taken)
+        waiting = queued + before
+        peak = ref or self.load_peak
+        counted = self.load_rate if self.load_rate is not None else rate
+        tok_share = min(1.0, counted / peak) if peak else 0.0
+        slot_share = 1.0 if exclusive else taken / total
+        load = min(1.0, max(tok_share, slot_share))
+        level = "idle" if load < 0.25 else "low" if load < 0.5 else "busy" if load < 0.8 else "saturated"
+        loaded = self.loaded()                                 # unloaded: a request waits for the model load first
+        would_wait = exclusive or waiting > 0 or free == 0 or not loaded
+        return {"load_pct": round(100 * load), "level": level, "would_wait": would_wait, "image_alone": exclusive,
+                "loaded": loaded,
+                "slots": {"total": total, "busy": running, "decoding": decoding, "reading_prompt": running - decoding,
+                          "free": free, "waiting": waiting},
+                "tok_s": {"now": round(rate, 1), "peak": round(peak, 1) if peak else None,
+                          "share_pct": round(100 * tok_share) if peak else None},
+                "server_load": len(live) + before,            # vLLM's GET /load figure: requests in flight, queued too
+                "advice": ("defer, an image request has the engine alone" if exclusive else
+                           "defer, requests are queueing" if waiting else
+                           "run now" if level in ("idle", "low") and not would_wait else "defer non-urgent work"),
+                "time": time.time()}
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
@@ -6163,6 +6311,7 @@ class Service:
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
             s = self.status if st is None else st
+            self.tokens_out += max(0, n - (s.get("generated") or 0))   # GET /v1/load: every request's tokens, counted
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
@@ -8157,6 +8306,9 @@ def make_handler(svc: Service):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif path in ("/v1/load", "/load"):
+                if self._authorized():
+                    self._json(200, svc.load_view())
             elif path == "/status":
                 if not self._authorized():                  # #212: it shows the end of the last answer
                     return
@@ -10443,6 +10595,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
+        # GET /v1/load's 100 % mark from last time (STRATA_LOAD_PEAK_FILE: kept elsewhere, e.g. out of a git checkout).
+        # Kept only where asked for: STRATA_LOAD_PEAK_FILE, or a <config>.load-peak.json that exists (an empty one
+        # will do); otherwise the mark lives in memory and nothing is written next to the config
+        peak_file = os.environ.get("STRATA_LOAD_PEAK_FILE") or str(Path(a.config).with_suffix("")) + ".load-peak.json"
+        if os.environ.get("STRATA_LOAD_PEAK_FILE") or Path(peak_file).exists():
+            svc.load_peak_path = peak_file
+            svc.load_peak_key = load_peak_key(cfg)
+            svc.load_peak = read_load_peak(svc.load_peak_path, svc.load_peak_key)
+            svc._load_peak_saved = (svc.load_peak, time.time())
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:
