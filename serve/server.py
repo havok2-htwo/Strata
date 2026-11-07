@@ -344,6 +344,34 @@ def _timeout_env(name: str, default: float) -> float | None:
     return None if v <= 0 else v
 
 
+def positive_float(value) -> float:
+    """A finite number above 0, else 0.0 (a bad env value or file entry is "not set", never nan or inf)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) and v > 0 else 0.0
+
+
+def load_peak_key(cfg: dict) -> str:
+    """GET /v1/load: what a load peak was measured with - the engine, its arguments and environment, the slots and the
+    cards.  A peak measured with another engine or config (production.json pointed elsewhere) is not this one's 100 %."""
+    keep = {k: cfg.get(k) for k in ("exe", "args", "env", "parallel", "gpu", "layer_split")}
+    return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def read_load_peak(path, key: str | None) -> float:
+    """The peak a file keeps, 0.0 when there is none: unreadable, not a number above 0, or measured with another
+    config (a file without "config" - one written by hand - is taken)."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        peak = positive_float(d["peak_tok_s"])
+        other = d.get("config") not in (None, key)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return 0.0
+    return 0.0 if other else peak
+
+
 # #1317 part 2: the quick watchdog for a FROZEN engine.  engine_silence_s (above) is generous on purpose: a slow PC reads a
 # prompt chunk for minutes without a line.  But an engine that prints nothing for ENGINE_STALL_S and also uses no CPU time and
 # moves no bytes of I/O in that time is not slow, it is idle or frozen (a deadlock in a CUDA call, a driver stall, a lost
@@ -356,11 +384,59 @@ PAR_COUNTERS = os.environ.get("STRATA_PAR_COUNTERS") == "1"   # research counter
 # STRATA_ADMIT_SHORT_FIRST tokens goes before longer ones (opt-in; unset or 0: whoever gets the lock first), and a
 # longer one that waited STRATA_ADMIT_MAX_WAIT_S (default 30) counts as short.  A chat question then waits for the one
 # read in progress, not for every agent read that came before it.
-try:
-    ADMIT_SHORT_FIRST = max(0, int(os.environ.get("STRATA_ADMIT_SHORT_FIRST") or 0))
-except ValueError:
-    ADMIT_SHORT_FIRST = 0
-ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
+# STRATA_ADMIT_BY_NEW=1 (opt-in): the order above (and the #656 give-way) ranks a prompt by the tokens the engine will
+# most likely have to READ - its length minus the start it shares with what this server recently sent the engine
+# (serve/admit_est.py) - not by its total length.  A multi-turn follow-up (15-20K in total, ~4K new) then goes before a
+# cold 11K first turn.  It turns the order on at 8192 when STRATA_ADMIT_SHORT_FIRST is not set, and the wait limit
+# defaults to 45 s instead of 30 (30 s puts the follow-ups behind the cold reads again, 45-60 s keeps them first; a cold
+# read waits at most that long before it counts as short).  STRATA_ADMIT_EST_BLOCKS: the 256-token block hashes kept
+# (default 65536, ~5 MB).  Only the order changes.
+def admit_env(env) -> tuple[int, bool, float, int]:
+    """(STRATA_ADMIT_SHORT_FIRST, STRATA_ADMIT_BY_NEW, STRATA_ADMIT_MAX_WAIT_S, STRATA_ADMIT_EST_BLOCKS) - see above."""
+    try:
+        short = max(0, int(env.get("STRATA_ADMIT_SHORT_FIRST") or 0))
+    except ValueError:
+        short = 0
+    by_new = str(env.get("STRATA_ADMIT_BY_NEW", "")).strip().lower() in ("1", "on", "true", "yes")
+    if by_new and short == 0 and not str(env.get("STRATA_ADMIT_SHORT_FIRST", "")).strip():
+        short = 8192
+    try:
+        wait = float(env.get("STRATA_ADMIT_MAX_WAIT_S", 45.0 if by_new else 30.0))
+    except ValueError:
+        wait = 45.0 if by_new else 30.0
+    try:
+        blocks = max(1, int(env.get("STRATA_ADMIT_EST_BLOCKS") or 65536))
+    except ValueError:
+        blocks = 65536
+    return short, by_new, (0.0 if wait <= 0 else wait), blocks     # (as _timeout_env: nan/inf kept as before)
+
+
+ADMIT_SHORT_FIRST, ADMIT_BY_NEW, ADMIT_MAX_WAIT_S, ADMIT_EST_BLOCKS = admit_env(os.environ)
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
+# --batch, with an engine run with STRATA_READ_YIELD=1 (INFO read_yield=1): a prompt read in progress gives way (BYIELD,
+# #656) to a waiting request that has at most STRATA_YIELD_SHORT new tokens to read (opt-in; unset or 0, or an engine
+# that does not say read_yield=1: the #656 rule - a waiting prompt under half the running one's length).  New tokens:
+# the prompt minus the longest start of it a slot holds (slot_held), so a short follow-up in a long conversation counts
+# as short (the engine's RAM cache is not seen here: the estimate errs towards not yielding).  Only while the read has
+# STRATA_YIELD_MIN_LEFT tokens left (default 4 x STRATA_YIELD_SHORT, at least 1024), asked again STRATA_YIELD_RETRY_S
+# after the engine answered `YIELDNO <slot> later` (default 2; `final`: not again for this request).  Every request
+# takes the usual slot (lanes, holes); the part read waits in a free slot the engine can keep it in (INFO yield_row=k:
+# b % k == k - 1, the top row of a pipelined group, which no pad row writes), reserved only while the read is paused,
+# and the resumed BGEN names it (yslot=<b>).  A paused read takes the control lines back only once no waiting request
+# is short any more (or after STRATA_ADMIT_MAX_WAIT_S), so a burst of short requests all goes first.
+# STRATA_YIELDS_MAX: how often one request's read gives way, with or without STRATA_YIELD_SHORT (unset: 2).
+YIELD_SHORT = max(0, _int_env("STRATA_YIELD_SHORT", 0))
+YIELD_MIN_LEFT = max(1, _int_env("STRATA_YIELD_MIN_LEFT", max(1024, 4 * YIELD_SHORT)))
+YIELDS_MAX_ENV = max(0, _int_env("STRATA_YIELDS_MAX", 2))
+YIELD_RETRY_S = _timeout_env("STRATA_YIELD_RETRY_S", 2.0) or 0.0
 # STRATA_COALESCE_PREFILL=N (research, PAR-H; needs the engine's BCO / BCOK lines): a request that takes the control lines
 # for its admission also sends the prompts of up to N-1 requests still waiting for them (BCO <slot> <ids>, into free slots
 # it reserves for them); the engine reads all the prompts in ONE layer-major pass, so the experts a layer streams are
@@ -374,6 +450,10 @@ COALESCE_WAIT_MS = max(0, int(os.environ.get("STRATA_COALESCE_WAIT_MS") or 0))  
 # longer pass only cost (measured 4 x 1 replicas at 8 requests: 168 against 196 tok/s with an unconditional wait).
 COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
 COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
+# --batch with images, on an engine without per-slot M-RoPE tables (no INFO mrope_slots=1): how long an image request
+# waits for the slots before it to finish (it runs alone, and new requests wait behind it) before it gives up with a 503
+# the client can retry.  STRATA_IMAGE_WAIT_S (0 = no limit).
+IMAGE_WAIT_S = _timeout_env("STRATA_IMAGE_WAIT_S", 120.0) or 0.0
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 STALL_IO_EPS_B = 1 << 20    # bytes read or written in that window
 
@@ -525,6 +605,11 @@ def unload_wait(value, default: float) -> float:
         return min(3600.0, max(0.0, float(v)))
     except ValueError:
         return default
+
+
+class ImageWaitTimeout(GpuBusy):
+    """--batch: an image request waited longer than STRATA_IMAGE_WAIT_S for the engine alone (the slots before it were
+    still decoding): a 503 the client can retry, and the text requests held behind it go on."""
 
 
 ENGINE_REQUEST = re.compile(
@@ -1117,6 +1202,34 @@ class _RequestOwned:
         self._store(obj)[self.name] = value
 
 
+class WaitEntry(list):
+    """A request waiting for the control lines (StrataEngine.wait_lens): the list `[plen, arrival, new, prompt,
+    request]` as before (plen: its length, or with STRATA_ADMIT_BY_NEW the estimate of its new tokens; new: ordered by
+    STRATA_ADMIT_SHORT_FIRST; prompt and request: for STRATA_COALESCE_PREFILL), with the named fields beside it that
+    only our switches use, so they can not shadow one another: `total` (its length, /v1/load), `ids` (its tokens,
+    STRATA_YIELD_SHORT), `held` (the cached new-token count, see StrataEngine._entry_new) and `unadmitted` (back from
+    waiting for a slot: /v1/load counts it in `admitting` already).  Compared by identity (`entry in wait_lens` never
+    compares the prompts)."""
+    __slots__ = ("total", "ids", "held", "unadmitted")
+    __eq__ = object.__eq__
+    __ne__ = object.__ne__
+    __hash__ = object.__hash__
+
+    def __init__(self, plen, arrival, new=False, prompt=None, request=None, *, total=None, ids=None,
+                 unadmitted=False):
+        super().__init__((plen, arrival, new, prompt, request))
+        self.total = plen if total is None else int(total)
+        self.ids = ids
+        self.held = None
+        self.unadmitted = bool(unadmitted)
+
+    plen = property(lambda self: self[0])
+    arrival = property(lambda self: self[1])
+    new = property(lambda self: self[2])
+    prompt = property(lambda self: self[3])
+    request = property(lambda self: self[4])
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1130,9 +1243,14 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    standing = 0                         # new requests standing back while an image request has the engine (/v1/load)
+    image_line = ()                      # (the started engine's own list, made with slot_cv; one never started has none)
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
     _yielded = _RequestOwned()
+    _yield_no = _RequestOwned()          # STRATA_YIELD_SHORT: the slot of a BYIELD the engine did not take (YIELDNO) ...
+    _yield_no_final = _RequestOwned(False)   # ... and whether it said `final` (not again for this request)
+    _own_est = _RequestOwned()           # STRATA_YIELD_SHORT: the running read's own WaitEntry (its cached new tokens)
     _last_done = _RequestOwned()
     _ctl_erred = _RequestOwned(False)
     _ctl_held = _RequestOwned(False)     # this thread already holds the control lines (Service.vram takes them itself)
@@ -1158,6 +1276,16 @@ class StrataEngine:
         if self.batch:
             tl = self.__dict__.setdefault("_tl", threading.local())
             tl.last = value
+
+    def _note_where(self, path, slot=None):
+        """STRATA_PREFIX_DIAG: where this thread's request runs now ("solo", "slot" with its slot, "alone" for an image
+        on an engine without per-slot M-RoPE tables; None: not yet).  The last one noted is where it ended."""
+        self.__dict__.setdefault("_tl", threading.local()).where = (path, slot)
+
+    def diag_where(self):
+        """(path, slot) of this thread's last request (see _note_where); None when nothing was noted."""
+        tl = self.__dict__.get("_tl")
+        return getattr(tl, "where", None) if tl is not None else None
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
@@ -1395,6 +1523,7 @@ class StrataEngine:
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+            self.image_line: list[object] = []          # image requests waiting for (or having) the engine alone
         if "rid_lock" not in self.__dict__:
             self.rid_lock = threading.Lock()
             self.rid_n = 0                              # --parallel requests' ids (rid=): never reused, a restart goes on from here
@@ -1552,6 +1681,7 @@ class StrataEngine:
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
         (PR #637)."""
         info = dict(self.info)
+        info.pop("mrope_slots", None)            # the new engine says it again, or not (its slot tables may not fit)
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
@@ -1902,6 +2032,11 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
                     self._yielded = (int(f[1]), int(f[2]))
+            elif line.startswith("YIELDNO "):            # STRATA_READ_YIELD: a BYIELD the engine did not take
+                f = line.split()                         # (<slot> later|final; no reason: later)
+                if len(f) >= 2 and f[1].lstrip("-").isdigit():
+                    self._yield_no = int(f[1])
+                    self._yield_no_final = f[2:3] == ["final"]
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
@@ -2088,17 +2223,47 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    YIELDS_MAX = YIELDS_MAX_ENV   # #656: how often one request's prompt read gives way (STRATA_YIELDS_MAX, unset: 2)
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
+                      quiet: bool = False, unadmitted: bool = False, total: int | None = None,
+                      since: float | None = None, ids: list[int] | None = None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these) - while an image request
+        waits for the engine alone, or has it (image_line), it stands back and is not counted as waiting meanwhile (a
+        read that gave way to it would otherwise wait for it, holding the slot the image request waits for).
+        `quiet`: the image request itself, never counted as waiting (a solo request is not moved into a slot for it,
+        and no read gives way to it).  `unadmitted`: not admitted yet, back from waiting for a free slot (it holds none):
+        it stands back like a new one, and STRATA_ADMIT_SHORT_FIRST does not order it.  A STRATA_COALESCE_PREFILL
+        follower given a slot (its prompt read into it) is in already: it never stands back (the image request waits
+        for that slot).  `total`: the prompt's length when `plen` is the estimate of its new tokens (STRATA_ADMIT_BY_NEW;
+        /v1/load shows both).  `since`: its first arrival (a request not admitted yet that asks again after waiting for
+        a slot keeps its place and its STRATA_ADMIT_MAX_WAIT_S).  `ids`: its tokens (STRATA_YIELD_SHORT: a paused read
+        gives way to a request with few new tokens)."""
+        def stands_back():                              # (the caller holds slot_cv)
+            return (new or unadmitted) and bool(self.image_line) and getattr(cancel, "_strata_preslot", None) is None
+        entry = WaitEntry(plen, time.monotonic() if since is None else float(since), new, prompt, cancel,
+                          total=total, ids=ids if YIELD_SHORT > 0 else None, unadmitted=unadmitted)
+
+        def may_go():                                   # (the caller holds slot_cv)
+            go = (counted or quiet) and (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1)
+            if (go and after_epoch is not None and YIELD_SHORT > 0 and self._yield_row() and
+                    self._short_waiting_besides(entry)):
+                go = False                              # STRATA_YIELD_SHORT: a paused read lets the whole burst go first
+            if go and counted and new and ADMIT_SHORT_FIRST > 0:
+                go = self._admit_next() is entry
+            return go
+        counted = stood = False                         # stood: standing back for an image request (/v1/load counts it)
         with self.slot_cv:
-            self.waiting += 1
-            self.wait_lens.append(entry)
-            self.arrivals.append(entry[1])
+            if not quiet and not stands_back():
+                self.waiting += 1
+                self.wait_lens.append(entry)
+                self.arrivals.append(entry[1])
+                counted = True
+            elif not quiet:
+                self.standing += 1
+                stood = True
         beat = time.monotonic()
         try:
             while True:
@@ -2110,13 +2275,28 @@ class StrataEngine:
                     # ends now (a clean 503) instead of waiting for control lines nothing will answer on.  While a
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
+                if new or unadmitted:
+                    with self.slot_cv:
+                        if counted and stands_back():       # an image request came: stand back until it is done
+                            self.waiting = max(0, self.waiting - 1)
+                            if entry in self.wait_lens:
+                                self.wait_lens.remove(entry)
+                            counted = False
+                            self.standing += 1
+                            stood = True
+                            self.slot_cv.notify_all()
+                        elif not self.image_line and not counted:
+                            self.waiting += 1
+                            self.wait_lens.append(entry)
+                            counted = True
+                            if stood:
+                                self.standing = max(0, self.standing - 1)
+                                stood = False
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                    if turn and new and ADMIT_SHORT_FIRST > 0:
-                        turn = self._admit_next() is entry
+                    turn = may_go()
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if new and ADMIT_SHORT_FIRST > 0:
+                    if counted and new and ADMIT_SHORT_FIRST > 0:
                         with self.slot_cv:              # a shorter one came while this one waited in acquire()
                             first = self._admit_next() is entry
                         if not first:
@@ -2124,21 +2304,22 @@ class StrataEngine:
                             with self.slot_cv:
                                 self.slot_cv.notify_all()
                             continue
-                    if self.alive():
+                    with self.slot_cv:
+                        back = stands_back()
+                    if self.alive() and not back:
                         if deadline is not None and time.monotonic() >= deadline:
                             self.ctl.release()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                         break
                     self.ctl.release()                  # it died (or is being restarted) while this one was getting
-                    turn = False                        # the lines: not the engine this request was meant for
+                    turn = False                        # the lines: not the engine this request was meant for (or
+                                                        # an image request came meanwhile: it goes first)
                 if not turn:
                     with self.slot_cv:
                         # #4738 (PR #4738's approach): the turn was read, and the lock given up, before this wait: a
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
-                        eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                        if eligible and new and ADMIT_SHORT_FIRST > 0:
-                            eligible = self._admit_next() is entry
+                        eligible = may_go()
                         if not eligible or not self.alive():
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
                 if cancel.is_set():
@@ -2149,9 +2330,12 @@ class StrataEngine:
         finally:
             with self.slot_cv:
                 previous_waiting = self.waiting
-                self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                if counted:
+                    self.waiting = max(0, self.waiting - 1)
+                    if entry in self.wait_lens:
+                        self.wait_lens.remove(entry)
+                if stood:
+                    self.standing = max(0, self.standing - 1)
                 if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
@@ -2175,7 +2359,7 @@ class StrataEngine:
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
-        picked = []
+        picked, followers = [], []
         total = len(lead_prompt)
         def seen() -> int:
             now = time.monotonic()
@@ -2209,8 +2393,13 @@ class StrataEngine:
                 rq._strata_co = True
                 total += len(prompt)
                 picked.append((slot, prompt))
+                followers.append((slot, rq))
         for slot, prompt in picked:
             self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+        for slot, rq in followers:
+            note = getattr(rq, "_strata_admitted", None)
+            if note is not None:                        # STRATA_ADMIT_BY_NEW: its read is sent (its prompt noted)
+                note()
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -2219,6 +2408,8 @@ class StrataEngine:
         """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
         next - one whose prompt is at most that long (it reads little) before a longer one, in arrival order within
         each; a longer one that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
+        With STRATA_ADMIT_BY_NEW an entry's length is the estimate of the tokens it will read (generate_batched) - the
+        same threshold on it (two groups, arrival order within each), not a sort by it.
         Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
@@ -2226,6 +2417,50 @@ class StrataEngine:
             return None
         return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
                                            e[1]))
+
+    def load_counts(self) -> dict:
+        """GET /v1/load: the admission state in one read - slots taken (a reserved, coalesced or ending one included),
+        new requests waiting for the control lines, requests waiting for a slot, standing back for an image request,
+        the image requests in line (the first one has, or waits for, the engine alone), and the waiting entries that are
+        already in (`resuming`: a read that gave way, a request back from a slot to the solo path (SOLO_AGAIN), one
+        that found its slot and goes on; `coalesced`: a STRATA_COALESCE_PREFILL follower whose prompt a request
+        before it read into its slot) - those run, they are not in line for room.  STRATA_ADMIT_BY_NEW: `admit_by_new`,
+        the waiting new requests' total and estimated new tokens and seconds waited, in arrival order (at most 32)."""
+        cv = self.__dict__.get("slot_cv")
+        if cv is None:                                  # never started
+            return {"slots_busy": 0, "waiting": 0, "admitting": 0, "resuming": 0, "coalesced": 0, "standing": 0,
+                    "image_line": 0}
+        with cv:
+            coalesced = resuming = 0
+            for e in self.wait_lens:                    # [plen, arrival, new, prompt, request] (see _take_control)
+                if len(e) > 4 and getattr(e[4], "_strata_preslot", None) is not None:
+                    coalesced += 1
+                elif not (len(e) > 2 and e[2]) or getattr(e, "unadmitted", False):
+                    resuming += 1                       # (back from a slot wait: in `admitting`, also when new=True)
+            c = {"slots_busy": sum(1 for b in self.slot_busy if b),
+                 "waiting": max(0, int(self.waiting) - coalesced - resuming),
+                 "admitting": int(self.admitting), "resuming": resuming, "coalesced": coalesced,
+                 "standing": int(self.standing), "image_line": len(self.image_line)}
+            if ADMIT_BY_NEW:
+                now = time.monotonic()
+                c["admit_by_new"] = [{"total": int(getattr(e, "total", e[0])), "est_new": int(e[0]),
+                                      "waited_s": round(now - e[1], 1)}
+                                     for e in sorted(self.wait_lens, key=lambda e: e[1]) if len(e) > 2 and e[2]][:32]
+        return c
+
+    def _admit_estimate(self):
+        """STRATA_ADMIT_BY_NEW: this engine's AdmitEstimate (serve/admit_est.py), emptied when the engine process
+        changed (a restart holds nothing of the old one's caches); None when off."""
+        if not ADMIT_BY_NEW:
+            return None
+        est = self.__dict__.get("admit_est")
+        if est is None:
+            from serve.admit_est import AdmitEstimate
+            est = self.__dict__.setdefault("admit_est", AdmitEstimate(max_blocks=ADMIT_EST_BLOCKS))
+        if est.gen != self.gen:
+            est.clear()
+            est.gen = self.gen
+        return est
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
@@ -2235,15 +2470,232 @@ class StrataEngine:
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
         slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
+                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0" or
+                self.image_line):                       # an image request waits for the slots to finish
             return False
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
-    def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+    def _shorter_waiting(self, plen: int, prompt: list[int] | None = None) -> bool:
+        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.  With
+        STRATA_ADMIT_BY_NEW both are the estimated new tokens (a new request's entry and this one's `plen`).
+        STRATA_YIELD_SHORT: someone waits with at most that many new tokens, and the running read (`prompt`) has at
+        least STRATA_YIELD_MIN_LEFT tokens left."""
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            if YIELD_SHORT <= 0 or prompt is None or not (getattr(self, "info", None) or {}).get("read_yield"):
+                return any(e[0] * 2 <= plen for e in self.wait_lens)
+            done, total = getattr(self, "progress", None) or (0, 0)
+            if total == len(prompt):                    # (`plen` may be an estimate: STRATA_ADMIT_BY_NEW)
+                left = total - done
+            else:
+                own = self._own_est
+                if own is None or own.ids is not prompt:
+                    own = self._own_est = WaitEntry(len(prompt), 0.0, ids=prompt)
+                left = self._entry_new(own)
+            if left < YIELD_MIN_LEFT:
+                return False
+            return any(self._entry_new(e) <= YIELD_SHORT for e in self.wait_lens)
+
+    def _short_waiting_besides(self, me) -> bool:
+        """STRATA_YIELD_SHORT (the caller holds slot_cv): a request other than `me` waits with at most that many new
+        tokens - a paused read (`me`) waits for it.  Not after STRATA_ADMIT_MAX_WAIT_S of waiting (never for good)."""
+        if ADMIT_MAX_WAIT_S > 0 and time.monotonic() - me[1] >= ADMIT_MAX_WAIT_S:
+            return False
+        return any(e is not me and self._entry_new(e) <= YIELD_SHORT for e in self.wait_lens)
+
+    def _entry_new(self, e) -> int:
+        """_new_tokens of a waiting entry (a WaitEntry with `ids`; any other entry: its `plen`), computed again only
+        when a slot's held tokens changed (each assignment puts a new list there: their ids and lengths are the key),
+        so the checks under slot_cv do not compare long token lists every time.  Only what a slot holds counts, also
+        with STRATA_ADMIT_BY_NEW: its estimate (`plen`) notes a prompt once its read is SENT, so a request sharing the
+        start of a read still in progress would look short and the read would give way to it for nothing; the
+        estimate orders admissions only."""
+        ids = getattr(e, "ids", None)
+        if ids is None:
+            return e[0]
+        key = tuple((id(h), len(h)) for h in self.slot_held)
+        if e.held is not None and e.held[0] == key:
+            return e.held[1]
+        v = self._new_tokens(ids, e.total)
+        e.held = (key, v)
+        return v
+
+    def _new_tokens(self, ids: list[int] | None, plen: int = 0) -> int:
+        """STRATA_YIELD_SHORT (the caller holds slot_cv): the tokens a prompt would read - its length minus the longest
+        start of it a slot holds (what the engine reuses from a slot; its RAM cache is not seen here)."""
+        if ids is None:
+            return plen
+        best = 0
+        for h in self.slot_held:
+            if h and best < len(h) < len(ids) and ids[:len(h)] == h:
+                best = len(h)
+        return len(ids) - best
+
+    def _yield_row(self) -> int:
+        """The engine's rule for a slot a read may give way into (INFO yield_row=k: b % k == k - 1); 0: STRATA_YIELD_SHORT
+        is off, or the engine has no STRATA_READ_YIELD (no INFO read_yield=1): the #656 give-way as before."""
+        info = getattr(self, "info", None) or {}
+        if YIELD_SHORT <= 0 or not info.get("read_yield"):
+            return 0
+        k = info.get("yield_row")
+        return k if isinstance(k, int) and k >= 1 else 1
+
+    def _yield_slot_ok(self, slot) -> bool:
+        """STRATA_YIELD_SHORT: may the engine keep a read that gives way in this slot (no pad row writes it)."""
+        k = self._yield_row()
+        return slot is not None and (k <= 1 or slot % k == k - 1)
+
+    def _yield_park_pick(self, own, prompt: list[int]):
+        """STRATA_YIELD_SHORT (the caller holds slot_cv): the slot a read's paused part waits in - its own admission's
+        slot when the engine can keep it there (a top row, or any slot without pipelined groups), else a free top-row
+        slot (one that holds nothing first, then the one used longest ago; it is idle meanwhile, so it widens no
+        group's window).  The request itself decodes in its own slot later.  None: none free now (asked again later)."""
+        if own is not None and self._yield_slot_ok(own):
+            return own
+        free = [b for b in self.slot_order if not self.slot_busy[b] and self._yield_slot_ok(b)]
+        if not free:
+            return None
+        return min(free, key=lambda b: (bool(self.slot_held[b]), self.slot_used[b]))
+
+    def _take_engine_alone(self, cancel, me, plen: int):
+        """The image request `me` (in image_line): waits for its turn among the image requests and for every slot to
+        be free, then takes the control lines, yielding None heartbeats.  True: it holds them and no slot is busy;
+        False: cancelled.  It waits for the slots without the control lines: a read that gave way (BYIELD) holds a
+        slot and needs them to go on (waiting with them is the deadlock of ENGINE_REVIEW finding 1)."""
+        beat = since = time.monotonic()
+        said = False
+        while True:
+            deadline = getattr(cancel, "_strata_queue_deadline", None)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+            if not self.alive() and not getattr(self, "starting", False):
+                raise EngineDied("the engine stopped while this request waited; it was not sent")
+            if IMAGE_WAIT_S > 0 and time.monotonic() - since >= IMAGE_WAIT_S:
+                raise ImageWaitTimeout(f"an image request runs alone and the other requests did not finish within "
+                                       f"{IMAGE_WAIT_S:.0f} s (STRATA_IMAGE_WAIT_S); try again")
+            with self.slot_cv:
+                first = bool(self.image_line) and self.image_line[0] is me
+                if first and any(self.slot_busy):
+                    self._reap_orphan_slots()           # (#1603: a busy flag nobody owns would hold it for good)
+                ready = first and not any(self.slot_busy)
+                if first and not ready and not said:
+                    said = True
+                    print(f"[strata] parallel: an image request waits for {sum(map(bool, self.slot_busy))} busy "
+                          "slot(s) to finish (it runs alone); new requests wait behind it", flush=True)
+                if not ready:
+                    self.slot_cv.wait(timeout=0.5)
+            if ready:
+                ok = yield from self._take_control(cancel, plen, quiet=True)
+                if not ok:
+                    return False
+                with self.slot_cv:
+                    if not any(self.slot_busy):
+                        return True
+                self.ctl.release()                      # a request that had the lines took a slot meanwhile
+                continue
+            if cancel.is_set():
+                return False
+            if time.monotonic() - beat >= 10.0:         # a heartbeat every 10 s, as _take_control
+                beat = time.monotonic()
+                yield None
+
+    def image_alone(self) -> bool:
+        """--batch: whether an image request needs the engine alone (_generate_alone).  An engine that keeps one M-RoPE
+        position table per slot (INFO mrope_slots=1) decodes image and text slots side by side, so its image requests
+        go through the batch like any other (GENI alone, BGENI into a slot).  One without it (an older engine, the slot
+        tables did not fit, another backend) mixes an image's positions into the other slots' rows: the request then
+        waits for the engine alone."""
+        return not (self.info or {}).get("mrope_slots")
+
+    def _generate_alone(self, ids, max_new, sampling, cancel, embeddings):
+        """--batch, a request with an image, on an engine without per-slot M-RoPE tables (image_alone): its table (the
+        image's positions) is one per GPU and is rebuilt at every admission, while each batch row reads it at its own
+        slot's position - an image decoding next to other slots gave them its positions, and itself theirs (silently
+        wrong text).  So an image request has the engine alone for its whole run: it queues behind the image requests
+        before it (image_line); from its arrival no new request is admitted, the ones in slots decode to their end, then
+        it takes the control lines with every slot free and keeps them to its DONE (GENI on the solo path; never moved
+        into a slot, since nothing it waits for STOPs it, and no read gives way to it)."""
+        self.progress, self.progress_ms, self.reused = None, 0, 0
+        keys = self.sampling_keys(sampling or {})
+        want_lp = top_logprobs(sampling or {}) is not None
+        if want_lp:
+            cancel._strata_lp_lines = LPLines(cancel)
+        out: list[int] = []
+        pending: list[int] = []
+        me = object()
+        with self.slot_cv:
+            self.image_line.append(me)
+            self.slot_cv.notify_all()
+        holding, born, phase, lines_q = False, self.gen, "none", None
+        try:
+            for attempt in range(3):
+                ok = yield from self._take_engine_alone(cancel, me, len(ids))
+                if not ok:
+                    return
+                holding, born, lines_q = True, self.gen, self.lines   # (#4451: the engine it has the lines of)
+                btrace("ctl acquired (alone, an image)")
+                deadline = getattr(cancel, "_strata_queue_deadline", None)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                self._last_done = None                  # (#879: this request's DONE decides below)
+                self._send(f"GENI {int(max_new)}{keys} {embeddings} {','.join(str(int(t)) for t in ids)}")
+                if deadline is not None:
+                    cancel._strata_queue_deadline = None
+                started = getattr(cancel, "_strata_queue_started", None)
+                if started is not None:
+                    started()
+                phase = "solo"
+                self._note_where("alone")
+                self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
+                self._ctl_erred = False
+                try:
+                    for x in self._control(cancel, pending.append, want_lp=want_lp, lines_q=lines_q):
+                        while pending:
+                            t = pending.pop(0)
+                            out.append(t)
+                            yield t
+                        if x is None:                   # a heartbeat (False: a token, flushed above)
+                            yield None
+                except ValueError as e:
+                    # the engine still had a slot decoding (its busy flag was freed here first: a BDONE wait that
+                    # timed out, a reaped orphan) and refused the picture: it changed nothing, so wait for the slots
+                    # again instead of failing the request
+                    if not (self._ctl_erred and str(e).startswith("vision:") and not out and attempt < 2):
+                        raise
+                    print(f"[strata] parallel: the engine refused the image request ({e}); waiting for its slots",
+                          flush=True)
+                    phase, holding = "none", False
+                    self.ctl.release()
+                    continue
+                break
+            phase = "none"                              # its DONE is read
+            while pending:
+                t = pending.pop(0)
+                out.append(t)
+                yield t
+            if self._done_finish() == "nonfinite":        # #879
+                raise EngineNonFinite("the engine's logits became non-finite (#879)")
+        finally:
+            # a consumer that left early (or an error): keep the engine and this server in step, as generate_batched
+            undrained = None
+            try:
+                if phase == "solo" and (self.gen != born or not self.alive() or self._ctl_erred):
+                    phase = "none"                      # #1012 / #1059: nothing to stop or drain
+                if phase == "solo":
+                    self._send("STOP")
+                    if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
+                        undrained = "DONE"
+            except EngineDied:
+                pass
+            if undrained is not None:                   # #4451: the lines stay with this exchange until its DONE
+                self._quarantine_control(undrained, born, lines_q, None, holding)
+                holding = False
+            if holding:
+                self.ctl.release()
+            with self.slot_cv:                          # the next image request, or the requests that stood back
+                if me in self.image_line:
+                    self.image_line.remove(me)
+                self.slot_cv.notify_all()
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -2256,6 +2708,10 @@ class StrataEngine:
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        self._note_where(None)
+        if embeddings and self.image_alone():           # an image: alone in the engine (see _generate_alone)
+            yield from self._generate_alone(ids, max_new, sampling, cancel, embeddings)
+            return
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
@@ -2272,8 +2728,42 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
-        ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+        # STRATA_ADMIT_BY_NEW: ranked by the tokens it will read (not with an image: its placeholder tokens are the
+        # same for every picture, so a shared start says nothing - it goes by its length, as before)
+        est = None if embeddings else self._admit_estimate()
+        rank, est_chain = len(prompt), None
+        if est is not None:
+            try:
+                _, rank, est_chain = est.estimate(prompt)
+            except Exception as ex:                     # (never fails a request: it goes by its length then)
+                print(f"[strata] admit: no estimate ({type(ex).__name__}: {ex}); ranked by length", flush=True)
+                est = None
+        by_new = est is not None                        # (the #656 give-way below compares the same estimate)
+        arrived_at = time.monotonic()                   # (STRATA_ADMIT_BY_NEW: its first arrival)
+        noted = threading.Lock()
+
+        def admitted():
+            # STRATA_ADMIT_BY_NEW: once, as its first read is sent - its GEN / BGEN, or the BCO line of a request
+            # that reads this prompt with its own (STRATA_COALESCE_PREFILL: _coalesce calls it on that thread)
+            nonlocal est_chain
+            if est is None or not noted.acquire(blocking=False):
+                return
+            waited = time.monotonic() - arrived_at
+            with self.slot_cv:
+                behind = int(self.waiting)
+            kind = ("short" if rank <= ADMIT_SHORT_FIRST else
+                    "long, max-wait" if waited >= ADMIT_MAX_WAIT_S else "long")
+            print(f"[strata] admit: total {len(ids)}, est. new {rank} (cached ~{len(ids) - rank}), "
+                  f"waited {waited:.1f} s, {kind}, {behind} waiting", flush=True)
+            try:
+                est_chain = est.note(list(ids), est_chain)   # read now: a request with the same start reuses it
+            except Exception:
+                est_chain = None
+        if by_new:
+            cancel._strata_admitted = admitted
+        ok = yield from self._take_control(cancel, rank, new=True,
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None,
+                                           total=len(prompt), ids=prompt)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2282,6 +2772,18 @@ class StrataEngine:
         #                                                 of the old process must never read (or answer on) the new ones
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
+        # STRATA_YIELD_SHORT: park - a slot reserved for this request's paused read (not the one it decodes in), on the
+        # engine process park_gen; yslot - the slot the next BGEN names as holding it; no_yield - YIELDNO final
+        park, park_gen, yslot, no_yield = None, None, None, False
+
+        def free_park():
+            nonlocal park
+            if park is not None and self.gen == park_gen:   # (after a restart the slot lists are the new engine's)
+                with self.slot_cv:
+                    self.slot_busy[park] = False
+                    self.slot_claims.discard(park)
+                    self.slot_cv.notify_all()
+            park = None
         pre = getattr(cancel, "_strata_preslot", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             slot, cancel._strata_preslot = pre, None
@@ -2293,7 +2795,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), ids=prompt)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -2314,22 +2816,42 @@ class StrataEngine:
                     if started is not None:
                         started()
                     phase = "solo"
+                    admitted()
+                    self._note_where("solo")
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
                     def others():
                         with self.slot_cv:
                             return self.waiting > 0
 
+                    asked_at = 0.0
+                    self._yield_no, self._yield_no_final = None, False
+
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
-                        nonlocal reserved
+                        nonlocal reserved, asked_at, no_yield
+                        if (reserved is not None and self._yield_no == reserved and self._yield_row() and
+                                (self._yield_no_final or time.monotonic() - asked_at >= YIELD_RETRY_S)):
+                            # STRATA_YIELD_SHORT: the engine did not take it (YIELDNO): the slot goes back, ask again
+                            # later (`final`: not for this request)
+                            no_yield = no_yield or self._yield_no_final
+                            self._yield_no, self._yield_no_final = None, False
+                            with self.slot_cv:
+                                self.slot_busy[reserved] = False
+                                self.slot_claims.discard(reserved)
+                                self.slot_cv.notify_all()
+                            reserved = None
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                not no_yield and self._shorter_waiting(rank if by_new else len(prompt), prompt)):
                             with self.slot_cv:          # the slot the part read will wait in
-                                reserved = self.pick_slot(prompt)
+                                # (STRATA_YIELD_SHORT: a free slot the engine can keep it in; the request decodes in
+                                # the usual slot after it - k > 1 - or in this one, as before)
+                                reserved = (self._yield_park_pick(None, prompt) if self._yield_row() > 1
+                                            else self.pick_slot(prompt))
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
+                                asked_at = time.monotonic()
                                 self._send_for(born, f"BYIELD {reserved}")
                     for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way,
                                            want_lp=want_lp, lines_q=lines_q):
@@ -2347,7 +2869,13 @@ class StrataEngine:
                         yield t
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
-                    if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
+                    if (self._yielded is not None and reserved is not None and self._yielded[0] == reserved and
+                            self._yield_row() > 1):
+                        # STRATA_YIELD_SHORT: the part read waits in `reserved` (a top row); the request goes on in
+                        # the usual slot, and its BGEN names the one that holds the part (yslot=)
+                        yielded_legs.append(self.last)
+                        park, park_gen, yslot, reserved = reserved, born, reserved, None
+                    elif self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
                         slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
                     elif reserved is not None:              # it did not give way: the slot is free again
@@ -2356,7 +2884,7 @@ class StrataEngine:
                             self.slot_claims.discard(reserved)
                             self.slot_cv.notify_all()
                         reserved = None
-                    if slot is None:
+                    if slot is None and yslot is None:      # (paused into `park`: on below, as a read that gave way)
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
@@ -2412,21 +2940,27 @@ class StrataEngine:
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
                                 return
-                            if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                            if not holding:             # (one with nothing generated yet is not admitted yet)
+                                # STRATA_ADMIT_BY_NEW, not admitted yet: it asks again as it did first - by its
+                                # estimate (not re-estimated: its own prompt is noted), keeping its arrival time
+                                ok = yield from (self._take_control(cancel, rank, new=True, unadmitted=True,
+                                                                    total=len(prompt), since=arrived_at, ids=prompt)
+                                                 if by_new and not out else
+                                                 self._take_control(cancel, len(prompt), unadmitted=not out,
+                                                                    ids=prompt))
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
                     if self._yielded is not None:           # it gave way: the others waiting then go first
-                        self.slot_held[slot] = list(prompt[:self._yielded[1]])
+                        self.slot_held[self._yielded[0]] = list(prompt[:self._yielded[1]])   # (its slot, or `park`)
                         self._yielded = None
                         yields += 1
                         self.ctl.release()
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, ids=prompt)
                         if not ok:
                             return
                         if self.gen != born:                    # #4451: the slot it holds was the old engine's
@@ -2436,7 +2970,9 @@ class StrataEngine:
                     while not sq[slot].empty():
                         sq[slot].get_nowait()
                     pf = self.pen_from_key(orig_len, len(prompt))
-                    head = f"BGENI {slot} {left}{keys}{pf} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}{pf}"
+                    # STRATA_YIELD_SHORT: the slot its paused part waits in, when not this one
+                    ys = f" yslot={yslot}" if yslot is not None and yslot != slot else ""
+                    head = f"BGENI {slot} {left}{keys}{pf} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}{pf}{ys}"
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": time.time(), "first_token": None}
@@ -2456,16 +2992,40 @@ class StrataEngine:
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
+                    admitted()
+                    self._note_where("slot", slot)
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
-                    asked = False
+                    asked = None      # the slot a BYIELD went out for
+                    asked_at = 0.0
+                    self._yield_no, self._yield_no_final = None, False
 
                     def ask():        # as give_way above, for the slot this admission reads into
-                        nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
-                            self._send_for(born, f"BYIELD {slot}")
-                            asked = True
+                        nonlocal asked, asked_at, no_yield, park, park_gen
+                        if (asked is not None and self._yield_no == asked and self._yield_row() and
+                                (self._yield_no_final or time.monotonic() - asked_at >= YIELD_RETRY_S)):
+                            # STRATA_YIELD_SHORT: not taken (YIELDNO): may ask again (`final`: not for this request);
+                            # a slot reserved for it goes back meanwhile
+                            no_yield = no_yield or self._yield_no_final
+                            self._yield_no, self._yield_no_final = None, False
+                            if asked == park:
+                                free_park()
+                            asked = None
+                        if (asked is None and not embeddings and yields < self.YIELDS_MAX and not no_yield and
+                                self._shorter_waiting(rank if by_new else len(prompt), prompt)):
+                            target = slot
+                            if self._yield_row():
+                                with self.slot_cv:  # its own slot if the engine can keep the part there, else a free
+                                    target = park if park is not None else self._yield_park_pick(slot, prompt)
+                                    if target is not None and target != slot and park is None:
+                                        self.slot_busy[target] = True   # (reserved while the read is paused)
+                                        self.slot_claims.add(target)
+                                        park, park_gen = target, born
+                            if target is None:
+                                return              # (no slot to keep it in now: asked at a later line)
+                            self._send_for(born, f"BYIELD {target}")
+                            asked = target
+                            asked_at = time.monotonic()
 
                     def note_progress():
                         # the terminal layer's live prompt counter (the batch admission path)
@@ -2512,7 +3072,16 @@ class StrataEngine:
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         yielded_legs.append(self.last)
+                        yslot = None
+                        free_park()
                         continue                            # gave way: again once the shorter request is in
+                    if (not cont and self._yielded is not None and park is not None and self._yielded[0] == park and
+                            not cancel.is_set()):
+                        yielded_legs.append(self.last)
+                        yslot = park                        # STRATA_YIELD_SHORT: gave way into `park`: on from there
+                        continue
+                    yslot = None
+                    free_park()                             # (the engine took the part back, or it ended)
                     break
                 self.ctl.release()
                 holding = False
@@ -2630,6 +3199,12 @@ class StrataEngine:
                 self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
             if holding:
                 self.ctl.release()
+            if (est is not None and est_chain is not None and len(out) > 1 and same and
+                    est.gen == born):                   # (after the lines are given back; not after a restart)
+                try:                                    # STRATA_ADMIT_BY_NEW: the next turn starts with these
+                    est.note(list(ids) + out[:-1], est_chain)
+                except Exception:
+                    pass
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
@@ -2638,6 +3213,7 @@ class StrataEngine:
                     self.slot_busy[reserved] = False
                     self.slot_claims.discard(reserved)
                     self.slot_cv.notify_all()
+            free_park()
             if slot is not None and same and not handed:
                 self.slot_live[slot] = None
                 self.slot_used[slot] = time.time()
@@ -2769,6 +3345,7 @@ class StrataEngine:
         if getattr(self, "batch", 0) and not self.multi:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
+        self._note_where("solo")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         # DeepSeek --parallel: the engine holds several conversations; this request is one of them (GEN ... rid=<id>), its
@@ -4860,10 +5437,16 @@ class Service:
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
+        # STRATA_PREFIX_DIAG=1 (opt-in): a line on each long prompt read saying where it parted from recent prompts
+        from serve.prefix_diag import PrefixDiag
+        self.prefix_diag = PrefixDiag.from_env(tokenizer)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
+        self.load_peak = 0.0                             # GET /v1/load: the highest SUSTAINED tok/s (the 100 % mark)
+        self.load_peak_path = None                       # ... kept here between runs (set from the run config)
+        self._load_peak_saved = (0.0, 0.0)               # (value, time) of the last write
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -5274,6 +5857,16 @@ class Service:
                     print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
+    def _vision_start(self):
+        """Start a dead (or unloaded) image encoder again for a request with images; requests without images leave it
+        (see ensure_loaded).  The caller holds self.fifo."""
+        if self._vision_down():
+            print("[strata] starting the vision encoder ...", flush=True)
+            try:
+                self.vision.restart()
+            except Exception as e:
+                raise EngineDied(f"the vision encoder failed to start: {e}") from e
+
     def free_vram_mib(self) -> int | None:
         """Free VRAM on the engine's (first) GPU, from the backend's reader - NVML, the amdgpu sysfs files (#301) or
         IOKit on macOS (Metal backend); None when it can't be read (then nothing is refused)."""
@@ -5317,10 +5910,12 @@ class Service:
                              "card's temperature and power, and the log; a request after "
                              f"{self.FATAL_GPU_WINDOW_S / 60:g} minutes tries again")
 
-    def ensure_loaded(self):
+    def ensure_loaded(self, vision: bool = True):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
-        the free-VRAM check.  The caller holds self.fifo."""
-        if self.loaded() and not self._vision_down():
+        the free-VRAM check.  The caller holds self.fifo.  `vision` False: for a request without images - a dead image
+        encoder does not fail it (it is started with the engine if it can be, else only that is said; an image request
+        starts it, or gets the error)."""
+        if self.loaded() and (not vision or not self._vision_down()):
             return
         hook_failed = None
         if self.before_load:
@@ -5379,8 +5974,12 @@ class Service:
             try:
                 self.vision.restart()
             except Exception as e:
-                raise EngineDied(f"the vision encoder failed to start: {e}") from e
-            vision_started = True
+                if vision:
+                    raise EngineDied(f"the vision encoder failed to start: {e}") from e
+                print(f"[strata] the vision encoder failed to start ({e}); requests without images go on, the next "
+                      "one with an image tries it again", flush=True)
+            else:
+                vision_started = True
         if self.loaded():
             return
         if getattr(self.engine, "unloaded", False):
@@ -5452,11 +6051,13 @@ class Service:
         print(f"[strata] {e}. {note} The next request starts the engine again."
               f"{' Its log: ' + log if log else ''}", flush=True)
 
-    def load(self):
-        """POST /load and every generation request: start the engine now if it is unloaded (raises GpuBusy)."""
+    def load(self, vision: bool = True):
+        """POST /load and every generation request: start the engine now if it is unloaded (raises GpuBusy).
+        `vision` False (a generation request, before its images are known): a dead image encoder does not fail it -
+        prepare() starts it for a request with images (ensure_loaded)."""
         # a request is on its way: the idle thread must not unload between this and the request's own start
         self.last_request_at = time.time()
-        if self.loaded() and not self._vision_down():
+        if self.loaded() and (not vision or not self._vision_down()):
             return
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
@@ -5474,7 +6075,7 @@ class Service:
                         trace["queue_s"] += round(loading - waiting, 3)
                         trace["state"] = "loading"
                 try:
-                    self.ensure_loaded()
+                    self.ensure_loaded(vision=vision)
                 finally:
                     if trace is not None:
                         with self.status_lock:
@@ -5599,7 +6200,7 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
-            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
+            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._load_sample(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
@@ -5608,6 +6209,108 @@ class Service:
                 # #1317: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt chunk on a
                 # slow card keeps the GPU at work while the host thread sleeps)
                 self.engine.gpu_busy = lambda: (self.telemetry.snapshot()["now"].get("gpu_util") or 0) >= 10
+
+    LOAD_PEAK_SAVE_S = 60.0     # the peak file is written at most this often, and only when the peak rose by 2 %
+    LOAD_SUSTAIN_S = 10.0       # the 100 % mark: the highest token rate HELD this long (a 1-s figure can be a burst)
+    LOAD_NOW_S = 3.0            # load_pct's tok/s: the same count over the last few seconds
+    tokens_out = 0              # every token a request got, all requests together (_note adds them)
+    load_peak_key = None        # what the peak was measured with (main(): the run config's engine keys)
+    load_rate = None            # the counted tok/s over LOAD_NOW_S (None: no telemetry sample yet)
+
+    def _load_sample(self) -> float:
+        """The telemetry calls this once a second: returns the live tok/s (the Monitor's series, as before) and raises
+        the load peak from the token count over the last LOAD_SUSTAIN_S - only while at least half the slots decoded
+        the whole time (one request's speed is not the server's capacity), so a burst a stalled consumer reads at once
+        is spread over the window instead of being taken as a rate."""
+        now = time.time()
+        with self.status_lock:
+            out = self.tokens_out
+            many = [st for st, _ in self.live_reqs.values()] or [self.status]
+            dec = sum(1 for st in many if st.get("busy") and st.get("first_token"))
+            win = self.__dict__.setdefault("_load_win", collections.deque())
+            win.append((now, out, dec))
+            while now - win[0][0] > self.LOAD_SUSTAIN_S + 0.5:
+                win.popleft()
+            recent = next((w for w in win if now - w[0] <= self.LOAD_NOW_S + 0.5), win[-1])
+            self.load_rate = (out - recent[1]) / (now - recent[0]) if now - recent[0] >= 1.0 else self.load_rate
+            span = now - win[0][0]
+            need = max(1, (int(getattr(self.engine, "batch", 0) or 0) + 1) // 2)
+            sustained = (out - win[0][1]) / span if span >= self.LOAD_SUSTAIN_S - 1.5 and \
+                min(w[2] for w in win) >= need else 0.0
+        if sustained > self.load_peak:
+            self.load_peak = sustained
+        saved, at = self._load_peak_saved
+        if self.load_peak_path and self.load_peak > saved * 1.02 and now - at >= self.LOAD_PEAK_SAVE_S:
+            self._save_load_peak(now)       # (checked every second: a rise inside the 60 s is written later, not lost)
+        return self._tok_s()
+
+    def _save_load_peak(self, now: float) -> None:
+        path = Path(self.load_peak_path)
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)      # (STRATA_LOAD_PEAK_FILE may name a new folder)
+            tmp.write_text(json.dumps({"peak_tok_s": round(self.load_peak, 1), "at": round(now),
+                                       "config": self.load_peak_key}))
+            os.replace(tmp, path)           # whole or not at all: a stop during the write must not leave half a file
+        except OSError:
+            pass
+        self._load_peak_saved = (self.load_peak, now)
+
+    def load_view(self) -> dict:
+        """GET /v1/load: how busy the server is, for clients that can hold back work that is not urgent.
+        `load_pct` is the larger of two shares: the counted tok/s against the highest rate held for LOAD_SUSTAIN_S with
+        half the slots or more decoding (or STRATA_LOAD_REF_TOK_S; none known yet: not used), and the slots taken
+        against all slots - all of them while an image request has, or waits for, the engine alone (nothing new is
+        admitted then).  `level`: idle < 25 %, low < 50 %, busy < 80 %, saturated from there.  `slots.waiting`: the
+        requests that wait - for the control lines, for a slot, behind an image request, or before they are
+        registered - each counted once; `would_wait`: a new request would wait now."""
+        ref = positive_float(os.environ.get("STRATA_LOAD_REF_TOK_S"))
+        rate = self._tok_s()
+        e = self.engine
+        par = int(getattr(e, "batch", 0) or 0)
+        total = par or 1
+        with self.status_lock:
+            live = [dict(st) for st, _ in self.live_reqs.values()] or ([dict(self.status)] if self.status.get("busy") else [])
+            before = int(self.status.get("queued") or 0)         # not registered yet: the single turn, a model load
+        # (looked up on the class: ReplicaEngine would hand a GET thread replica 0's; it sums `waiting` itself)
+        c = e.load_counts() if par and hasattr(type(e), "load_counts") else \
+            {"waiting": int(getattr(e, "waiting", 0) or 0)}
+        image_line, slots_busy = int(c.get("image_line", 0)), int(c.get("slots_busy", 0))
+        exclusive = image_line > 0
+        # registered requests that wait (each is in live_reqs from before engine.generate, first_token None): for the
+        # control lines, for a slot, standing back, the image requests behind the first - and the first one too while
+        # the slots before it still decode (it takes the engine only once every slot is free)
+        queued = (int(c.get("waiting", 0)) + int(c.get("admitting", 0)) + int(c.get("standing", 0)) +
+                  max(0, image_line - 1) + int(exclusive and slots_busy > 0))
+        running = min(total, max(0, len(live) - queued))         # in a slot, or the one on the solo path
+        decoding = min(running, sum(1 for st in live if st.get("first_token")))
+        taken = max(running, min(total, slots_busy))           # (a reserved or ending slot is taken too)
+        free = 0 if exclusive else max(0, total - taken)
+        waiting = queued + before
+        peak = ref or self.load_peak
+        counted = self.load_rate if self.load_rate is not None else rate
+        tok_share = min(1.0, counted / peak) if peak else 0.0
+        slot_share = 1.0 if exclusive else taken / total
+        load = min(1.0, max(tok_share, slot_share))
+        level = "idle" if load < 0.25 else "low" if load < 0.5 else "busy" if load < 0.8 else "saturated"
+        loaded = self.loaded()                                 # unloaded: a request waits for the model load first
+        would_wait = exclusive or waiting > 0 or free == 0 or not loaded
+        extra = {}
+        if "admit_by_new" in c:                                # STRATA_ADMIT_BY_NEW: the order's estimates
+            est = getattr(e, "__dict__", {}).get("admit_est")
+            extra["admit_by_new"] = {"short_first": ADMIT_SHORT_FIRST, "max_wait_s": ADMIT_MAX_WAIT_S,
+                                     "waiting": c["admit_by_new"], **({"cache": est.stats()} if est else {})}
+        return {**extra, "load_pct": round(100 * load), "level": level, "would_wait": would_wait, "image_alone": exclusive,
+                "loaded": loaded,
+                "slots": {"total": total, "busy": running, "decoding": decoding, "reading_prompt": running - decoding,
+                          "free": free, "waiting": waiting},
+                "tok_s": {"now": round(rate, 1), "peak": round(peak, 1) if peak else None,
+                          "share_pct": round(100 * tok_share) if peak else None},
+                "server_load": len(live) + before,            # vLLM's GET /load figure: requests in flight, queued too
+                "advice": ("defer, an image request has the engine alone" if exclusive else
+                           "defer, requests are queueing" if waiting else
+                           "run now" if level in ("idle", "low") and not would_wait else "defer non-urgent work"),
+                "time": time.time()}
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
@@ -5893,6 +6596,7 @@ class Service:
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                            self._vision_start()      # a dead encoder: an image starts it, text does not
                             self._vision_up()         # an elastic encoder is not running until a picture needs it
                             self.vision.encode(src)
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
@@ -5940,6 +6644,11 @@ class Service:
         images = images_of(messages)
         ds_pics = False                                  # DeepSeek pictures (the engine's own tower): the file is already written
         if images:
+            last_a = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+            where = [f"{i}:{m.get('role')}" for i, m in enumerate(messages) if isinstance(m.get("content"), list)
+                     and any(isinstance(x, dict) and x.get("type") == "image" for x in m["content"])]
+            print(f"[strata] image request: {len(images)} picture(s) in messages {', '.join(where)} of {len(messages)} "
+                  f"(last assistant turn: {last_a}), {len(ids)} tokens", flush=True)
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             if self.vision is None:
@@ -5972,6 +6681,7 @@ class Service:
             # same FIFO as the requests.
             with self._turn(cancel):
                 if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                    self._vision_start()         # a request without images does not start a dead encoder
                     self._vision_up()
                 try:
                     encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
@@ -6181,6 +6891,7 @@ class Service:
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
             s = self.status if st is None else st
+            self.tokens_out += max(0, n - (s.get("generated") or 0))   # GET /v1/load: every request's tokens, counted
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
@@ -6314,6 +7025,7 @@ class Service:
         # so the generated reasoning must not become this request's cached input (#615).
         segments = []
         timed_out = False
+        diag_job = None                                 # STRATA_PREFIX_DIAG: this request's figures, compared after the lock
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
         first_engine_token_s = None  # this request, from entering the engine queue; includes queue/prefill
@@ -6388,11 +7100,13 @@ class Service:
                     # #1603: a parallel request stays counted as queued until it is registered as running below -
                     # waiting here for the fifo (an image encode, a /v1/vram resize) left it neither - and one on a
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
+                    # A dead or unstartable image encoder fails only a request with images (as before): one
+                    # without images goes on without it
                     if not par:
-                        self.ensure_loaded()
-                    elif not (self.loaded() and not self._vision_down()):
+                        self.ensure_loaded(vision=bool(emb))
+                    elif not (self.loaded() and not (emb and self._vision_down())):
                         with self._inference_fifo(deadline, cancel):
-                            self.ensure_loaded()
+                            self.ensure_loaded(vision=bool(emb))
                     with self.status_lock:
                         if par:
                             self.status["queued"] -= 1
@@ -6666,6 +7380,11 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
+                            if getattr(self, "prefix_diag", None) is not None and segments and not admission_rejected:
+                                where = getattr(self.engine, "diag_where", None)
+                                diag_job = dict(reused=last.get("reused"), prompt_read=last.get("prompt_read"),
+                                                where=where() if callable(where) else ("solo", None),
+                                                finish=finish, images=bool(emb))
                             self.history.append({
                                 "id": request_id,
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
@@ -6732,6 +7451,13 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                    if diag_job is not None:            # STRATA_PREFIX_DIAG (opt-in): never fails the request
+                        try:
+                            note = self.prefix_diag.observe(ids, raw_ids, **diag_job)
+                            if note:
+                                print(note, flush=True)
+                        except Exception as e:          # noqa: BLE001
+                            print(f"[strata] prefix-diag: skipped ({type(e).__name__}: {e})", flush=True)
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -7551,6 +8277,35 @@ class BadBody(Exception):
         self.status = status
 
 
+class ProgressWriter:
+    """The SSE stream's wfile under STREAM_WRITE_TIMEOUT_S (#4271).  socket.sendall's timeout bounds the WHOLE write
+    (Python 3.5+), so one large event (a Responses `response.completed`, a released tool argument, a long held-back
+    text) to a client that is slow but still reading failed as a timeout after STREAM_WRITE_TIMEOUT_S.  send() in a
+    loop restarts the limit with every piece that goes out: only a write that makes no progress for that long fails
+    (TimeoutError, an OSError: the stream loops treat it as a disconnect)."""
+
+    closed = False
+
+    def __init__(self, sock):
+        self._sock = sock
+
+    def write(self, data) -> int:
+        view = memoryview(data).cast("B")
+        sent = 0
+        while sent < len(view):
+            sent += self._sock.send(view[sent:])     # waits at most the socket's timeout for room, sends a part
+        return sent
+
+    def writable(self) -> bool:
+        return True
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
@@ -8146,6 +8901,9 @@ def make_handler(svc: Service):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif path in ("/v1/load", "/load"):
+                if self._authorized():
+                    self._json(200, svc.load_view())
             elif path == "/status":
                 if not self._authorized():                  # #212: it shows the end of the last answer
                     return
@@ -8590,6 +9348,7 @@ def make_handler(svc: Service):
             if STREAM_WRITE_TIMEOUT_S > 0:
                 try:
                     self.connection.settimeout(STREAM_WRITE_TIMEOUT_S)     # (#4271) a stuck write ends as OSError: disconnected
+                    self.wfile = ProgressWriter(self.connection)          # ... a slow one that still reads does not
                 except OSError:
                     pass
 
@@ -8644,7 +9403,7 @@ def make_handler(svc: Service):
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
-            svc.load()
+            svc.load(vision=False)    # (images: prepare() starts the encoder)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
             # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
@@ -8868,7 +9627,7 @@ def make_handler(svc: Service):
                 check_request_sampling(req)                   # the request is also the sampling dict (see below)
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
-            svc.load()
+            svc.load(vision=False)
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
@@ -8906,7 +9665,7 @@ def make_handler(svc: Service):
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
 
         def _anthropic(self, req):
-            svc.load()
+            svc.load(vision=False)
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
@@ -10431,6 +11190,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
+        # GET /v1/load's 100 % mark from last time (STRATA_LOAD_PEAK_FILE: kept elsewhere, e.g. out of a git checkout).
+        # Kept only where asked for: STRATA_LOAD_PEAK_FILE, or a <config>.load-peak.json that exists (an empty one
+        # will do); otherwise the mark lives in memory and nothing is written next to the config
+        peak_file = os.environ.get("STRATA_LOAD_PEAK_FILE") or str(Path(a.config).with_suffix("")) + ".load-peak.json"
+        if os.environ.get("STRATA_LOAD_PEAK_FILE") or Path(peak_file).exists():
+            svc.load_peak_path = peak_file
+            svc.load_peak_key = load_peak_key(cfg)
+            svc.load_peak = read_load_peak(svc.load_peak_path, svc.load_peak_key)
+            svc._load_peak_saved = (svc.load_peak, time.time())
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:
