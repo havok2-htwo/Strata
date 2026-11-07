@@ -409,6 +409,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(slot_chain_test tests/program/slot_chain_test.cpp)
   target_include_directories(slot_chain_test PRIVATE include)
   add_test(NAME slot_chain_test COMMAND slot_chain_test)
+  # STRATA_MSG_CKPT_TAIL: where a prompt read checkpoints in front of its last message (against the default path and
+  # STRATA_CACHE_MESSAGE_BOUNDARY as it was), and a host model of an agent's turns (header-only, CPU)
+  add_executable(message_cut_test tests/program/message_cut_test.cpp)
+  target_include_directories(message_cut_test PRIVATE include)
+  add_test(NAME message_cut_test COMMAND message_cut_test)
 
   # the prompt planner's host-memory model (#2824): header-only, no GPU
   add_executable(prefill_plan_test tests/program/prefill_plan_test.cpp)
