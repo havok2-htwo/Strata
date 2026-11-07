@@ -389,6 +389,38 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     return checkpoint_save(c, ss, g, error, staged);
 }
 
+bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState& ss,
+                                  const ModelGeometry& g, std::string& error, const ConversationCapture& how) {
+    if (how.plain()) return conversation_checkpoint_save(c, ss, g, error);
+#if defined(STRATA_GPU_METAL)
+    (void) g;
+    return strata::metal_engine::window_checkpoint_save(c, &ss, error);
+#endif
+    // STRATA_PARK_CAPTURE: the same bytes as above, copied on this thread alone through StagedCopy (staged or stoppable,
+    // or straight); never through STRATA_CKPT_ASYNC's stage or STRATA_CKPT_GATHER's buffers, which the serve thread uses
+    ConversationStateSizes z;
+    if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    const size_t layers = owned_qsa(ss);
+    c.gdn.resize(z.gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
+    c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
+    c.dev_tag = 0;
+    conversation_detail::StagedCopy staged(how.staging, how.staging_bytes, how.cancel);
+    auto save = [&](void* dst, const void* src, size_t bytes) {
+        if (!bytes) return true;
+        if (!dst || !src) return fail(error, "missing running-state buffer");
+        return staged.copy(dst, src, bytes, error);
+    };
+    if (!save(c.gdn.data(), ss.gdn_state, c.gdn.size()) ||
+        !save(c.ple.data(), ss.ple_hist, c.ple.size())) return false;
+    for (size_t j = 0; j < layers; ++j) {
+        const auto& st = owned(ss, j);
+        if (!save(c.tails.data() + j * z.tail, st.idx_tail, z.tail) ||
+            !save(c.dead.data() + j * z.dead, st.idx_dead, z.dead) ||
+            !save(c.block_pos.data() + j * z.block_pos, st.idx_block_pos, z.block_pos)) return false;
+    }
+    return staged.finish(error);
+}
+
 bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
                                      const ModelGeometry& g, std::string& error) {
     const VramSlot* hit = nullptr;
@@ -615,6 +647,51 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         if (slot != 0)
             for (auto& k : captured.kv) k.pending = token();
     }
+    image = std::move(captured);
+    return true;
+}
+
+bool conversation_capture_prepare(std::string& error) {
+    cudaStream_t s = nullptr;
+    std::array<cudaEvent_t, 2> ev{};
+    cudaError_t e = conversation_detail::private_stream(s);
+    if (e == cudaSuccess) e = conversation_detail::staging_events(ev);
+    if (e == cudaSuccess) return true;
+    error = std::string("conversation snapshot copy stream: ") + cudaGetErrorString(e);
+    return false;
+}
+
+bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view,
+                                const SessionState& ss, const ModelGeometry& g,
+                                const QsaState* draft, std::string& error,
+                                ConversationKvReuse reuse, size_t* reused_bytes, const ConversationCapture& how) {
+    if (how.plain())
+        return conversation_snapshot_save(image, view, ss, g, draft, error, std::move(reuse), reused_bytes);
+    // STRATA_PARK_CAPTURE: the capture above without the joins and the process-wide stages (STRATA_CKPT_ASYNC,
+    // STRATA_PARK_ASYNC): its caller ordered the state's writes before it (or `how.device_sync` waits for them here),
+    // and every copy is this thread's own.  The same image.
+    size_t estimate = 0;
+    if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) ||
+        (how.device_sync && !sync(error))) return false;
+    // Build into a new object so a failure cannot publish a partial snapshot.
+    SavedConversation captured;
+    captured.geometry = geometry_key(g);
+    captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
+    captured.live.ids = view.ids; captured.live.imgs = view.images;
+    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+    const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
+    captured.kv = std::move(reuse.kv);
+    const size_t layers = owned_qsa(ss);
+    captured.kv.resize(layers + (draft ? 1 : 0));
+    if (!conversation_checkpoint_save(captured.live, ss, g, error, how)) return false;
+    const int64_t upto = (int64_t) view.ids.size();
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
+                                  unchanged, reused_bytes, how)) return false;
+    // The draft's final cell may not have been computed when the output cap was
+    // reached. Refresh that page even when the main prefix continued unchanged.
+    if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
+                                       std::max<int64_t>(0, unchanged - 1), reused_bytes, how)) return false;
     image = std::move(captured);
     return true;
 }

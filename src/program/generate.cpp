@@ -368,8 +368,43 @@ bool admit_merge_first_env() {
 // checkpoints it drops (evicted, pruned, a batch slot's old one) and saves the next checkpoint into them, so a save
 // resizes nothing (no zero-fill of ~118 MB of fresh vectors) and a slot's copy reuses their pages.  Every byte is
 // overwritten by the copy, so the checkpoints are the same
-bool park_async_env() {   // STRATA_PARK_ASYNC (strata/core/conversation_snapshot.hpp)
-    static const bool on = [] { const char* v = std::getenv("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
+bool park_async_env() {   // STRATA_PARK_ASYNC (strata/core/conversation_snapshot.hpp; off under STRATA_PARK_CAPTURE)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PARK_ASYNC");
+        return v != nullptr && v[0] == '1' && !strata::core::conversation_park_capture_env();
+    }();
+    return on;
+}
+// STRATA_PARK_CAPTURE_THREADS=1 (read once; off by default): a layer split's park captures every stage's image at
+// once, each on a thread of its own device (ParkThreads), instead of one stage after the other.  Each part is the same
+// capture of the same state, so the parked image is the same
+bool park_capture_threads_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PARK_CAPTURE_THREADS");
+        return v && v[0] != '0';
+    }();
+    return on;
+}
+// STRATA_PARK_CAPTURE=1 (read once; off by default): the conversation a request leaves in the main sessions is
+// captured right after the request (its DONE / BADM), on one thread per stage device while the batch slots decode,
+// instead of at the next request's start with every slot stopped.  Nothing writes the main sessions until the next
+// request, so the capture is the image a park at that request would take; that request then only decides whether to
+// keep it (parked as before) or not (its K/V pages are kept for the next park, as a restore's are).  Implies
+// STRATA_PARK_CAPTURE_THREADS for a park it falls back to.  STRATA_PARK_CAPTURE_VERIFY=1 also takes the synchronous
+// capture at every park and requires the same bytes (the engine stops with ERR otherwise).  Not STRATA_PARK_ASYNC
+// (a different park, conversation_snapshot.hpp): with both set this one runs and that one stays off
+bool park_capture_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PARK_CAPTURE");
+        return v && v[0] != '0';
+    }();
+    return on;
+}
+bool park_capture_verify_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PARK_CAPTURE_VERIFY");
+        return v && v[0] != '0';
+    }();
     return on;
 }
 bool ckpt_pool_env() {
@@ -2395,6 +2430,75 @@ private:
     std::condition_variable go_, done_;
     std::vector<std::thread> threads_;
     const std::function<void(size_t)>* job_ = nullptr;
+    size_t n_ = 0, pending_ = 0;
+    uint64_t round_ = 0;
+    bool stop_ = false;
+};
+
+/// STRATA_PARK_CAPTURE: the size of each of a stage's two pinned staging blocks (one ConversationBuffer segment)
+constexpr size_t kParkStaging = strata::core::ConversationBuffer::segment_bytes;
+
+/// STRATA_PARK_CAPTURE_THREADS / STRATA_PARK_CAPTURE: runs job(k), k = 0..n-1, each on persistent thread k (one per
+/// stage device: a thread keeps its private copy stream per device, as StageThreads' do), without waiting: start()
+/// returns at once, wait() when every job of the round has returned.  The threads go where StageThreads' go.  One
+/// round at a time (start() waits for the one before); a job does not throw.
+class ParkThreads {
+public:
+    ParkThreads() = default;
+    ParkThreads(const ParkThreads&) = delete;
+    ParkThreads& operator=(const ParkThreads&) = delete;
+    ~ParkThreads() {
+        wait();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        go_.notify_all();
+        for (std::thread& t : threads_) t.join();
+    }
+    void start(size_t n, std::function<void(size_t)> job) {
+        if (n == 0) return;
+        wait();   // (the round before, if nobody waited for it: one that only frees memory)
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            while (threads_.size() < n) {
+                const size_t k = threads_.size();
+                threads_.emplace_back([this, k] { loop(k); });
+            }
+            job_ = std::move(job);
+            n_ = n;
+            pending_ = n;
+            ++round_;
+        }
+        go_.notify_all();
+    }
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_.wait(lk, [&] { return pending_ == 0; });
+        job_ = nullptr;
+    }
+private:
+    void loop(size_t k) {
+        strata::platform::name_this_thread("strata-park", (int) k);
+        StageThreads::spread_current_thread();
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            go_.wait(lk, [&] { return stop_ || round_ != seen; });
+            if (stop_) return;
+            seen = round_;
+            if (k >= n_) continue;   // a round with fewer jobs than threads
+            const std::function<void(size_t)>* job = &job_;
+            lk.unlock();
+            (*job)(k);
+            lk.lock();
+            if (--pending_ == 0) done_.notify_all();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable go_, done_;
+    std::vector<std::thread> threads_;
+    std::function<void(size_t)> job_;
     size_t n_ = 0, pending_ = 0;
     uint64_t round_ = 0;
     bool stop_ = false;
@@ -12079,6 +12183,77 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: STRATA_GATE_EVICT: the physical-RAM gate evicts only what can help and "
                                  "stops after 2 evictions in a row that did not raise the available RAM by half their "
                                  "size\n");
+        // STRATA_PARK_CAPTURE: the capture of the main sessions a request left (park_capture_start, after it), on one
+        // ParkThreads thread per stage device, that the next request's park decision takes (park_capture_take) or stops
+        // (park_capture_drop).  Declared before the threads: the threads stop first (park_stop), then this goes
+        struct AsyncPark {
+            bool pending = false;                 ///< a capture was started and not yet taken or dropped
+            std::atomic<bool> cancel{false};      ///< stops the capture between two blocks
+            std::vector<int32_t> live;            ///< what the capture holds: the tokens, pictures and control vector
+            std::vector<ImgKey> live_imgs;        ///  mode of the main sessions when it started
+            bool cvec = true;
+            std::vector<int> dev;                 ///< per stage (0 = the first): its device
+            std::vector<strata::core::SavedConversation> parts;      ///< per stage: its image
+            std::vector<strata::core::ConversationKvReuse> reuse;    ///< per stage: the retained K/V it starts from
+            std::vector<std::string> why;
+            std::vector<char> ok;
+            std::vector<size_t> reused;
+            std::vector<double> ms;
+            std::vector<std::exception_ptr> thrown;
+            std::vector<void*> staging;           ///< per stage: two pinned blocks of kParkStaging bytes
+            Clock::time_point t0;
+            bool off_noted = false;               ///< the once-only line why a capture cannot run beside the slots
+            ~AsyncPark() { for (void* p : staging) if (p != nullptr) cudaFreeHost(p); }
+        } apark;
+        ParkThreads park_threads;   // STRATA_PARK_CAPTURE_THREADS / STRATA_PARK_CAPTURE (started on first use)
+        struct ParkStop {
+            AsyncPark& a; ParkThreads& t;
+            ~ParkStop() { a.cancel.store(true); t.wait(); }
+        } park_stop{apark, park_threads};
+        const bool park_threads_on = park_capture_threads_env() || park_capture_env();
+        bool park_capture_on = park_capture_env() && conversations.enabled();
+        if (strata::core::conversation_park_capture_env()) {
+            const char* v = std::getenv("STRATA_PARK_ASYNC");
+            if (v != nullptr && v[0] == '1')
+                std::fprintf(stderr, "strata serve: STRATA_PARK_ASYNC=1 is ignored: STRATA_PARK_CAPTURE%s is set, and its "
+                                     "park capture runs instead (the two are different parks; set one of them)\n",
+                             park_capture_env() ? "" : "_THREADS");
+        }
+        if (park_capture_on) {
+            // the staging blocks and every thread's copy stream and events now, so a capture beside the slots
+            // allocates and creates nothing on the device
+            const size_t n = stages.size() + 1;
+            int main_dev = 0;
+            cudaGetDevice(&main_dev);
+            apark.dev.resize(n);
+            for (size_t k = 0; k < n; ++k) apark.dev[k] = k == 0 ? main_dev : stages[k - 1]->dev;
+            apark.staging.assign(2 * n, nullptr);
+            for (size_t i = 0; i < apark.staging.size() && park_capture_on; ++i) {
+                const strata::core::OnDevice on(apark.dev[i / 2]);
+                if (cudaHostAlloc(&apark.staging[i], kParkStaging, cudaHostAllocPortable) != cudaSuccess) {
+                    apark.staging[i] = nullptr;
+                    park_capture_on = false;
+                }
+            }
+            std::vector<std::string> why(n);
+            if (park_capture_on) {
+                park_threads.start(n, [&](size_t k) {
+                    const strata::core::OnDevice on(apark.dev[k]);
+                    (void) strata::core::conversation_capture_prepare(why[k]);
+                });
+                park_threads.wait();
+                for (const std::string& w : why)
+                    if (!w.empty()) park_capture_on = false;
+            }
+            (void) cudaGetLastError();
+            if (park_capture_on)
+                std::fprintf(stderr, "strata serve: STRATA_PARK_CAPTURE: a finished request's conversation is captured "
+                                     "beside the slots on %zu thread%s (%zu x %zu MiB pinned staging)\n", n,
+                             n == 1 ? "" : "s", apark.staging.size(), kParkStaging >> 20);
+            else
+                std::fprintf(stderr, "strata serve: STRATA_PARK_CAPTURE is off: the pinned staging or a copy stream "
+                                     "could not be set up; parking as before\n");
+        }
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
         // STRATA_PARK_ASYNC: set by the request around its park - the live checkpoints it drops right after (they move
@@ -12287,32 +12462,72 @@ int main(int argc, char** argv) {
                         if (c.gdn.empty()) break;
                         storage.push_back(std::move(c));
                     }
-                std::vector<ConvCheckpoint> moved;   // STRATA_PARK_ASYNC: the ones this request drops (view: the rest)
-                if (park_drops && n_st == 0 && src.with_reuse) {   // (the main session's checkpoints only, not an idle slot's)
-                    size_t w = 0;
-                    for (size_t i = 0; i < checks.size(); ++i) {
-                        if (park_drops(static_cast<const ConvCheckpoint&>(checks[i]))) { moved.push_back(std::move(checks[i])); continue; }
-                        if (w != i) checks[w] = std::move(checks[i]);
-                        ++w;
+                if (park_threads_on && n_st > 0) {
+                    // STRATA_PARK_CAPTURE_THREADS: every stage's capture at once, each on its device's thread with its
+                    // own copies; the same captures as below (each stage's device synchronized first), the parts put
+                    // together in stage order.  (A split takes nothing from STRATA_CKPT_POOL and moves nothing in.)
+                    const size_t n = n_st + 1;
+                    int main_dev = 0;
+                    cudaGetDevice(&main_dev);
+                    std::vector<strata::core::SavedConversation> part(n);
+                    std::vector<std::string> why(n);
+                    std::vector<size_t> reused(n, 0);
+                    std::vector<char> ok(n, 0);
+                    std::vector<std::exception_ptr> thrown(n);
+                    strata::core::ConversationCapture how;
+                    how.own_copies = true;
+                    park_threads.start(n, [&](size_t k) {
+                        try {
+                            const strata::core::OnDevice on(k == 0 ? main_dev : stages[k - 1]->dev);
+                            if (k == 0) {
+                                ok[0] = strata::core::conversation_snapshot_save(part[0], view, src.session, g, draft0,
+                                                                                 why[0], std::move(reuse), &reused[0], how);
+                                return;
+                            }
+                            if (cudaDeviceSynchronize() != cudaSuccess) { why[k] = "stage sync failed"; return; }
+                            const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k - 1], src.cvec};
+                            ok[k] = strata::core::conversation_snapshot_save(part[k], view_k, *src.stage_sessions[k - 1], g,
+                                        draft_of(k - 1), why[k], std::move(stage_reuse[k - 1]), &reused[k], how);
+                        } catch (...) {
+                            thrown[k] = std::current_exception();
+                        }
+                    });
+                    park_threads.wait();
+                    for (size_t k = 0; k < n; ++k)
+                        if (thrown[k]) std::rethrow_exception(thrown[k]);
+                    for (size_t k = 0; k < n; ++k)
+                        if (!ok[k]) { err = why[k]; return false; }
+                    image = std::move(part[0]);
+                    for (size_t k = 1; k < n; ++k) image.stage_images.push_back(std::move(part[k]));
+                    for (size_t k = 0; k < n; ++k) reused_bytes += reused[k];
+                } else {
+                    std::vector<ConvCheckpoint> moved;   // STRATA_PARK_ASYNC: the ones this request drops (view: the rest)
+                    if (park_drops && n_st == 0 && src.with_reuse) {   // (the main session's checkpoints only, not an idle slot's)
+                        size_t w = 0;
+                        for (size_t i = 0; i < checks.size(); ++i) {
+                            if (park_drops(static_cast<const ConvCheckpoint&>(checks[i]))) { moved.push_back(std::move(checks[i])); continue; }
+                            if (w != i) checks[w] = std::move(checks[i]);
+                            ++w;
+                        }
+                        checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
                     }
-                    checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
-                }
-                const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
-                        std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
-                        moved.empty() ? nullptr : &moved);
-                for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
-                if (!saved) return false;
-                pool_topup();   // what the park took (and what moved out) is allocated again, in the background
-                for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
-                    auto& st = stages[k];
-                    const strata::core::OnDevice on(st->dev);
-                    if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
-                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
-                    strata::core::SavedConversation part;
-                    if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
-                            std::move(stage_reuse[k]), &reused_bytes))
-                        return false;
-                    image.stage_images.push_back(std::move(part));
+                    const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
+                            std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
+                            moved.empty() ? nullptr : &moved);
+                    for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
+                    if (!saved) return false;
+                    pool_topup();   // what the park took (and what moved out) is allocated again, in the background
+                    for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
+                        auto& st = stages[k];
+                        const strata::core::OnDevice on(st->dev);
+                        if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
+                        const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
+                        strata::core::SavedConversation part;
+                        if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
+                                std::move(stage_reuse[k]), &reused_bytes))
+                            return false;
+                        image.stage_images.push_back(std::move(part));
+                    }
                 }
                 const auto mem_after = strata::core::sample_host_memory();
                 if (!strata::core::conversation_memory_admit(
@@ -15379,6 +15594,310 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // ---- STRATA_PARK_CAPTURE (park_capture_env, AsyncPark).  Stage k's part of the capture, on its thread: the
+        // captures park_source makes, copied through the pinned staging blocks with no device-wide wait
+        // (park_capture_start ordered every write of the state before it); the checkpoints are the stage's list as
+        // conversation_checkpoints_split gives it to a park, copied (the loop keeps reading `checks`, nothing writes it
+        // while the capture runs)
+        const std::function<void(size_t)> park_capture_job = [&](size_t k) {
+            try {
+                const auto t = Clock::now();
+                const strata::core::OnDevice on(apark.dev[k]);
+                const size_t n_st = stages.size();
+                std::vector<ConvCheckpoint> mine = strata::core::conversation_checkpoints_stage_copy(checks, n_st, k);
+                const std::vector<ConvCheckpoint> none;
+                const strata::core::ConversationView view{apark.live, apark.live_imgs, none, apark.cvec};
+                strata::core::ConversationCapture how;
+                how.device_sync = false;
+                how.staging[0] = apark.staging[2 * k];
+                how.staging[1] = apark.staging[2 * k + 1];
+                how.staging_bytes = kParkStaging;
+                how.cancel = &apark.cancel;
+                // the draft layer's K/V: with the first stage's image without a split or with the drafter on the first
+                // card (0.1.44 mtp_first), else with the last stage's (park_current_body's draft0 / draft_last)
+                const strata::core::QsaState* draft = !use_mtp ? nullptr
+                    : k == 0 ? ((n_st == 0 || mtp_first) ? &mtp.kv_state() : nullptr)
+                             : (!mtp_first && k == n_st ? &mtp.kv_state() : nullptr);
+                apark.ok[k] = strata::core::conversation_snapshot_save(apark.parts[k], view, k == 0 ? ss : stages[k - 1]->ss,
+                                  g, draft, apark.why[k], std::move(apark.reuse[k]), &apark.reused[k], how);
+                if (apark.ok[k]) apark.parts[k].checkpoints = std::move(mine);
+                apark.ms[k] = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+            } catch (...) {
+                apark.thrown[k] = std::current_exception();
+            }
+        };
+        struct ChecksMergeBack {   // park_source's: the split checkpoints go back together whichever way it ends
+            strata::core::ConversationCheckpointSplit& cs; std::vector<ConvCheckpoint>& checks; bool on;
+            ~ChecksMergeBack() { if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
+        };
+        // a capture's images are freed on a park thread (their pages go back to the kernel off the request's path)
+        auto park_capture_discard = [&]() {
+            auto trash = std::make_shared<std::pair<std::vector<strata::core::SavedConversation>,
+                                                    std::vector<strata::core::ConversationKvReuse>>>(
+                std::move(apark.parts), std::move(apark.reuse));
+            apark.parts.clear();
+            apark.reuse.clear();
+            park_threads.start(1, [trash](size_t) { trash->first.clear(); trash->second.clear(); });
+        };
+        // after a request: start the capture of what the main sessions hold, if a park may want it.  Whatever keeps it
+        // from running beside the slots leaves it to the park at the next request, as without the switch.
+        auto park_capture_start = [&]() {
+            if (!park_capture_on || apark.pending) return;
+            if (!live_ok || live.empty() || !conversations.wants((int64_t) live.size()) || nan_flush) return;
+            if (kvg.on) {   // the elastic K/V moves cells between requests (kvg_ensure / kvg_trim)
+                if (!apark.off_noted)
+                    std::fprintf(stderr, "strata serve: STRATA_PARK_CAPTURE does not run with the elastic K/V; parking "
+                                         "as before\n");
+                apark.off_noted = true;
+                return;
+            }
+            if (pipe_inflight()) return;   // (groups running past the request: the park at the next request)
+            const size_t n_st = stages.size(), n = n_st + 1;
+            // the request's last work on every device (its commit, the slot copy, the drafter) is done before a copy
+            // starts; no group runs yet (the next pump starts them), so these waits are on this request's work only
+            for (size_t k = 0; k < n; ++k) {
+                const strata::core::OnDevice on(apark.dev[k]);
+                if (cudaDeviceSynchronize() != cudaSuccess) return;   // (the next request meets the fault)
+            }
+            std::string e;
+            if (use_mtp && !mtp.idle(e)) return;
+            // (STRATA_CKPT_ASYNC: the checkpoints' host copies have landed before a capture thread copies them)
+            strata::core::conversation_checkpoint_join(nullptr);
+            // park_source's estimate and its RAM admission, without evicting anything: a capture that may not be kept
+            // must not cost a parked conversation (the one the next request restores, oldest first).  What does not
+            // fit is left to the park at the next request, which may evict
+            const strata::core::QsaState* draft0 = (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state();
+            auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return use_mtp && !mtp_first && k + 1 == n_st ? &mtp.kv_state() : nullptr; };
+            strata::core::ConversationKvReuse reuse = conversations.take_reuse_for(live);   // (#1503: this conversation's only)
+            std::vector<char> keep(n, 0);   // stage k's retained K/V is valid for this capture
+            size_t estimate = 0, retained = 0;
+            bool fits = true;
+            try {
+                strata::core::ConversationCheckpointSplit cs;
+                if (n_st > 0) cs = strata::core::conversation_checkpoints_split(std::move(checks), n_st);
+                ChecksMergeBack merge_back{cs, checks, n_st > 0};
+                const strata::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
+                size_t stage_estimate = 0;
+                for (size_t k = 0; k < n_st && fits; ++k) {
+                    const strata::core::OnDevice on(stages[k]->dev);
+                    const strata::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached};
+                    size_t b = 0;
+                    if (!strata::core::conversation_snapshot_bytes(view_k, stages[k]->ss, g, draft_of(k), b, e)) {
+                        fits = false;
+                        break;
+                    }
+                    if (k < reuse.stages.size() && !reuse.stages[k].kv.empty()) {
+                        size_t r = 0;
+                        if (strata::core::conversation_snapshot_capture_bytes(reuse.stages[k], view_k, stages[k]->ss, g,
+                                                                              draft_of(k), r, e)) {
+                            b = r;
+                            retained += reuse.stages[k].bytes();
+                            keep[k + 1] = 1;
+                        }
+                    }
+                    stage_estimate += b;
+                }
+                if (fits && strata::core::conversation_snapshot_bytes(view, ss, g, draft0, estimate, e)) {
+                    const size_t fresh = estimate;
+                    if (!reuse.kv.empty()) {
+                        if (strata::core::conversation_snapshot_capture_bytes(reuse, view, ss, g, draft0, estimate, e)) {
+                            retained += reuse.kv.capacity() * sizeof(strata::core::ConversationKv);
+                            for (const auto& l : reuse.kv) retained += l.bytes();
+                            keep[0] = 1;
+                        } else {
+                            estimate = fresh;
+                        }
+                    }
+                    estimate += stage_estimate;
+                } else {
+                    fits = false;
+                }
+            } catch (const std::bad_alloc&) {
+                fits = false;
+            }
+            if (fits) fits = estimate <= conversations.budget();
+            if (fits) {
+                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                const auto mem = strata::core::sample_host_memory();
+                fits = strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
+                                                               estimate > retained ? estimate - retained : 0, floor);
+            }
+            if (!fits) {
+                conversations.restore_reuse(std::move(reuse));
+                return;
+            }
+            try {
+                apark.live = live;
+                apark.live_imgs = live_imgs;
+                apark.cvec = cvec_cached;
+                apark.parts.clear();
+                apark.parts.resize(n);
+                apark.reuse.clear();
+                apark.reuse.resize(n);
+                apark.why.assign(n, std::string());
+                apark.ok.assign(n, 0);
+                apark.reused.assign(n, 0);
+                apark.ms.assign(n, 0.0);
+                apark.thrown.assign(n, nullptr);
+                std::vector<strata::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
+                stage_reuse.resize(n_st);
+                reuse.stages.clear();
+                if (keep[0]) apark.reuse[0] = std::move(reuse);
+                for (size_t k = 0; k < n_st; ++k)
+                    if (keep[k + 1]) apark.reuse[k + 1] = std::move(stage_reuse[k]);
+            } catch (const std::bad_alloc&) {
+                apark.parts.clear();
+                apark.reuse.clear();
+                return;   // (the retained K/V is gone: the next park copies everything)
+            }
+            apark.cancel.store(false);
+            apark.pending = true;
+            apark.t0 = Clock::now();
+            park_threads.start(n, park_capture_job);
+        };
+        // stop a capture and drop it (#879's flush, VRAM, SAVE / RESTORE: they change what it reads)
+        auto park_capture_drop = [&]() {
+            if (!apark.pending) return;
+            apark.cancel.store(true);
+            park_threads.wait();
+            apark.pending = false;
+            park_capture_discard();
+        };
+        // STRATA_PARK_CAPTURE_VERIFY: the synchronous capture park_source takes, without retained K/V
+        auto park_capture_sync = [&](strata::core::SavedConversation& out) -> bool {
+            const size_t n_st = stages.size();
+            const strata::core::QsaState* draft0 = (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state();
+            auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return use_mtp && !mtp_first && k + 1 == n_st ? &mtp.kv_state() : nullptr; };
+            strata::core::ConversationCheckpointSplit cs;
+            if (n_st > 0) cs = strata::core::conversation_checkpoints_split(std::move(checks), n_st);
+            ChecksMergeBack merge_back{cs, checks, n_st > 0};
+            const strata::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
+            strata::core::ConversationCapture how;
+            how.own_copies = true;   // (the same bytes as the plain capture, without its staged copies)
+            if (!strata::core::conversation_snapshot_save(out, view, ss, g, draft0, err, {}, nullptr, how)) return false;
+            for (size_t k = 0; k < n_st; ++k) {
+                const strata::core::OnDevice on(stages[k]->dev);
+                if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
+                const strata::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached};
+                strata::core::SavedConversation part;
+                if (!strata::core::conversation_snapshot_save(part, view_k, stages[k]->ss, g, draft_of(k), err, {}, nullptr,
+                                                              how))
+                    return false;
+                out.stage_images.push_back(std::move(part));
+            }
+            return true;
+        };
+        // the park decision with a capture running: `due` - park it (as park_source would: superseded copies, the
+        // budget, the RAM floor, then the cache); not due - stop it, and a complete one's K/V pages are kept for the
+        // next park (the session's cells [0, live), as after a restore; this request's rewrites limit them).  false:
+        // `err` says why (a failed copy, as a park's)
+        auto park_capture_take = [&](bool due, size_t held) -> bool {
+            const auto tw = Clock::now();
+            if (!due) apark.cancel.store(true);
+            park_threads.wait();
+            apark.pending = false;
+            const double wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
+            const size_t n = apark.parts.size();
+            bool complete = n > 0;
+            double capture_ms = 0.0;
+            for (size_t k = 0; k < n; ++k) {
+                complete = complete && apark.ok[k] && !apark.thrown[k];
+                capture_ms = std::max(capture_ms, apark.ms[k]);
+            }
+            // nothing writes the main sessions between the capture's start and here: the same tokens say so
+            const bool same = live_ok && apark.live == live && apark.live_imgs == live_imgs && apark.cvec == cvec_cached;
+            if (!due) {
+                if (complete && same && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                    std::vector<std::vector<strata::core::ConversationKv>> stage_kv;
+                    for (size_t k = 1; k < n; ++k) stage_kv.push_back(std::move(apark.parts[k].kv));
+                    conversations.retain(std::move(apark.parts[0].kv), (int64_t) live.size(), std::move(stage_kv), live);
+                }
+                park_capture_discard();
+                return true;
+            }
+            for (size_t k = 0; k < n; ++k)
+                if (apark.thrown[k]) {
+                    try {
+                        std::rethrow_exception(apark.thrown[k]);
+                    } catch (const std::bad_alloc&) {
+                        std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+                        park_capture_discard();
+                        return true;
+                    }
+                }
+            for (size_t k = 0; k < n; ++k)
+                if (!apark.ok[k]) {
+                    err = apark.why[k];
+                    park_capture_discard();
+                    return false;
+                }
+            if (!same) {
+                std::fprintf(stderr, "strata serve: conversation cache: the capture beside the slots no longer matches "
+                                     "the live conversation (a bug); parking it now instead\n");
+                park_capture_discard();
+                return park_current(held);
+            }
+            try {
+                strata::core::SavedConversation image = std::move(apark.parts[0]);
+                size_t reused_bytes = apark.reused[0];
+                for (size_t k = 1; k < n; ++k) {
+                    image.stage_images.push_back(std::move(apark.parts[k]));
+                    reused_bytes += apark.reused[k];
+                }
+                park_capture_discard();
+                if (park_capture_verify_env()) {
+                    strata::core::SavedConversation ref;
+                    if (!park_capture_sync(ref)) return false;
+                    if (!strata::core::conversation_image_same(image, ref)) {
+                        err = "STRATA_PARK_CAPTURE_VERIFY: the capture beside the slots differs from the synchronous capture";
+                        return false;
+                    }
+                    std::fprintf(stderr, "strata serve: STRATA_PARK_CAPTURE_VERIFY: %zu tokens, %zu bytes identical\n",
+                                 live.size(), ref.bytes());
+                }
+                // park_source's steps around its capture, in its order
+                if (const size_t dropped = conversations.drop_superseded(live, live_imgs, checks, cvec_cached))
+                    std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
+                                 "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
+                if (!conversations.make_room(image.bytes(), held)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                                 image.bytes() >> 20);
+                    return true;
+                }
+                // the RAM floor beside the capture (its pages are in already): the least recently active parked
+                // conversations go until it holds, as the park's admission gate evicts for its capture
+                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                size_t evicted = 0;
+                std::optional<strata::core::HostMemoryReading> mem;
+                auto admit = [&] {
+                    mem = strata::core::sample_host_memory();
+                    return strata::core::conversation_memory_admit(
+                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, 0, floor);
+                };
+                while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
+                       conversations.evict_oldest())
+                    ++evicted;
+                if (!admit()) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s; evicted %zu, %zu still parked)\n",
+                                 (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(), evicted,
+                                 conversations.size());
+                    return true;
+                }
+                if (evicted)
+                    std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%lld MiB floor)\n",
+                                 evicted, evicted == 1 ? "" : "s", (long long) o.conversation_cache_min_free_mib);
+                const size_t snapshot_bytes = image.bytes();
+                const bool stored = conversations.put(std::move(image), held);
+                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu capture=async capture_ms=%.1f wait_ms=%.1f\n",
+                             stored ? "parked" : "skipped", live.size(),
+                             std::chrono::duration<double, std::milli>(Clock::now() - tw).count(),
+                             conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes,
+                             reused_bytes, capture_ms, wait_ms);
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+            }
+            return true;
+        };
         auto pipe_drain = [&]() -> bool {
             while (pipe_inflight())
                 if (!pump(false)) return false;
@@ -15443,6 +15962,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
+                park_capture_drop();   // (STRATA_PARK_CAPTURE: it may move the sessions' memory)
                 std::string verr;
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
                 else vram_command(line, verr);
@@ -15534,6 +16054,7 @@ int main(int argc, char** argv) {
             // that step is allowed <seconds> (session_phase_limit_s) by the watchdog and by the server, no more.
             // (A verifier commit that fails before the command still answers ERR and exits, as for a request.)
             if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+                park_capture_drop();   // (STRATA_PARK_CAPTURE: a session restore rewrites what it reads)
                 const bool save = line[0] == 'S';
                 const std::string path = line.substr(save ? 5 : 8);
                 const auto t0 = Clock::now();
@@ -16129,6 +16650,7 @@ int main(int argc, char** argv) {
             // state, so nothing that may hold it is continued: the live session, every checkpoint, every parked
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
             if (nan_flush) {
+                park_capture_drop();   // (STRATA_PARK_CAPTURE: nothing of it is kept, and it reads `checks`)
                 nan_flush = false;
                 if (nf_prompt_windows) {
                     nf_prompt_windows = false;
@@ -16380,6 +16902,7 @@ int main(int argc, char** argv) {
                 };
             }
             if (borrow && !pin_sibling && park_worth) {
+                park_capture_drop();   // (STRATA_PARK_CAPTURE: the park beside the guarded donor is the synchronous one)
                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
                 const bool parked_ok = park_current(0);
                 const bool blocked = conversations.guard_blocked();
@@ -16401,6 +16924,12 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
+            } else if (apark.pending) {   // STRATA_PARK_CAPTURE: the capture started after the last request
+                if (!park_capture_take((!from_live || incoming || slot_source >= 0) && !pin_sibling && park_worth,
+                                       incoming ? incoming->bytes() : 0)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
             } else if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && park_worth &&
                        !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
@@ -16408,6 +16937,10 @@ int main(int argc, char** argv) {
             }
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
+                // STRATA_PARK_CAPTURE: K/V pages retained from a restore describe the cells this copy overwrites with
+                // another conversation's (a park that did not run - live_ok was false - left them): they go, as at a
+                // session restore, so no later capture takes them for this conversation's
+                if (park_capture_on) conversations.take_reuse();
                 const auto t0 = Clock::now();
                 if (!copy_from_slot(slot_source, slot_ck, err)) {
                     // the main session may be half written: read this prompt from the start
@@ -19983,6 +20516,7 @@ int main(int argc, char** argv) {
                 helper_blobs_before = blobs;
                 helper_bytes_before = bytes;
             }
+            park_capture_start();   // STRATA_PARK_CAPTURE: the conversation the request leaves, captured beside the slots
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_GPU_METAL)
