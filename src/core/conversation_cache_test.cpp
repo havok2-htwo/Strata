@@ -162,8 +162,16 @@ int main() {
         pinned.checkpoints.back().gdn.resize(64, 1);
         cache.put(std::move(pinned));
         cache.put(image({9, 8, 7}));
+        // STRATA_GATE_EVICT's view of the same choice: the pinned entry counts for nothing, the next victim is the
+        // unpinned one evict_oldest() takes
+        const size_t unpinned = image({9, 8, 7}).bytes();
+        check(cache.evictable_bytes() == unpinned, "evictable_bytes counts the unpinned entries only");
+        check(cache.oldest_evictable_bytes() == std::optional<size_t>(unpinned),
+              "oldest_evictable_bytes is the entry evict_oldest takes (past the older pinned one)");
         check(cache.evict_oldest() && cache.size() == 1, "the oldest unpinned conversation went (the pinned one is older)");
         check(!cache.evict_oldest() && cache.size() == 1, "only a pinned one is left: nothing more can go");
+        check(cache.evictable_bytes() == 0 && !cache.oldest_evictable_bytes(),
+              "only a pinned one is left: nothing evictable, no victim");
         // #879: after non-finite logits every parked conversation goes, the pinned one too
         cache.put(image({4, 5, 6}));
         std::vector<ConversationKv> kv(1);
@@ -512,7 +520,12 @@ int main() {
         two.guard(m2.serial);
         check(!two.put(image({9, 9, 9})) && two.guard_blocked() && two.size() == 2 && two.evictions() == 0,
               "no slot beside the donor and the pinned document: refused before evicting anything");
+        // STRATA_GATE_EVICT: neither the guarded donor nor the pinned document is evictable
+        check(two.evictable_bytes() == 0 && !two.oldest_evictable_bytes(), "guarded donor and pin: nothing evictable");
         two.unguard();
+        check(two.evictable_bytes() == two.find(m2.serial)->bytes() &&
+                  two.oldest_evictable_bytes() == std::optional<size_t>(two.find(m2.serial)->bytes()),
+              "unguarded, the donor is the next victim");
         // a match that reaches the pinned prefix is taken, not borrowed: one conversation keeps holding the pin
         const auto on_pin = two.best(std::vector<int64_t>{1, 2, 3, 4, 5, 6, 77}, {}, true);
         check(on_pin.tokens == 6 && !on_pin.live && !two.borrows(on_pin), "a pinned prefix is taken, not borrowed");
@@ -605,6 +618,110 @@ int main() {
               back[0].stage_parts.size() == 2, "a restored image's parts are all whole");
         auto none = conversation_checkpoints_split({}, 3);
         check(conversation_checkpoints_merge(std::move(none), back) && back.empty(), "no checkpoints: nothing to do");
+
+        // STRATA_PARK_CAPTURE: each stage's list copied out of the chain is what split moves into it, and the chain
+        // stays as it is
+        std::vector<ConversationCheckpoint> chain = original;
+        chain[2].pinned = true;
+        chain[0].tails.assign(16, 4);
+        chain[2].stage_parts[0].dead.assign(8, 6);
+        chain[2].plan.chunk = 4096; chain[2].plan.from = 0; chain[2].plan.to = 9000;
+        const auto before = chain;
+        auto moved = conversation_checkpoints_split(std::vector<ConversationCheckpoint>(chain), 2);
+        for (size_t k = 0; k <= 2; ++k) {
+            const auto copied = conversation_checkpoints_stage_copy(chain, 2, k);
+            const auto& want = k == 0 ? moved.stage0 : moved.parts[k - 1];
+            bool equal = copied.size() == want.size();
+            for (size_t j = 0; equal && j < copied.size(); ++j) equal = conversation_checkpoint_same(copied[j], want[j]);
+            check(equal, "stage copy == the split's list for that stage");
+            bool plans = true;   // (the prompt plan rides with stage 0's list only, as split leaves it)
+            for (size_t j = 0; plans && j < copied.size(); ++j)
+                plans = copied[j].plan.chunk == want[j].plan.chunk && copied[j].plan.to == want[j].plan.to;
+            check(plans, "stage copy keeps the prompt plan where split does");
+            size_t bytes_c = 0, bytes_w = 0;   // what a parked image is charged: the copy a capture makes of the list
+            for (const auto& c : copied) bytes_c += c.bytes();
+            for (const auto& c : std::vector<ConversationCheckpoint>(want)) bytes_w += c.bytes();
+            check(bytes_c == bytes_w && copied.capacity() == std::vector<ConversationCheckpoint>(want).capacity(),
+                  "stage copy is charged like the capture's copy of the split's list");
+        }
+        bool kept = chain.size() == before.size();
+        for (size_t j = 0; kept && j < chain.size(); ++j) kept = conversation_checkpoint_same(chain[j], before[j]);
+        check(kept, "stage copy leaves the chain as it was");
+        check(conversation_checkpoints_stage_copy(chain, 2, 3).empty(), "no such stage: nothing");
+        const auto whole = conversation_checkpoints_stage_copy(chain, 0, 0);
+        bool all = whole.size() == chain.size();
+        for (size_t j = 0; all && j < whole.size(); ++j) all = conversation_checkpoint_same(whole[j], chain[j]);
+        check(all, "no layer split: every checkpoint as it is");
+
+        // STRATA_SLOT_PARK: the chain a slot's image takes along leaves out the turn checkpoints of earlier slot images
+        chain[2].slot_turn = true;
+        for (size_t k = 0; k <= 2; ++k) {
+            const auto along = conversation_checkpoints_stage_copy(chain, 2, k, true);
+            check(along.size() == 1 && along[0].ids == chain[0].ids && !along[0].slot_turn,
+                  "the chain copy leaves the slot turn checkpoint out (each stage's list)");
+            const auto all2 = conversation_checkpoints_stage_copy(chain, 2, k);
+            check(all2.size() == 2 && all2[1].slot_turn, "without the switch it is copied, mark and all");
+        }
+        {
+            const auto along = conversation_checkpoints_stage_copy(chain, 0, 0, true);
+            check(along.size() == 2 && along[0].ids == chain[0].ids && along[1].ids == chain[1].ids,
+                  "no layer split: every checkpoint but the slot turn one");
+        }
+        chain[2].slot_turn = false;
+
+        // the deep comparison a verified capture uses: any byte, stamp or mark that differs is seen
+        auto ck = chain[2];
+        check(conversation_checkpoint_same(ck, chain[2]), "a checkpoint is the same as its copy");
+        ck.stage_parts[1].gdn[5] ^= 1;
+        check(!conversation_checkpoint_same(ck, chain[2]), "a stage part's byte differs");
+        ck = chain[2]; ck.used += 1;
+        check(!conversation_checkpoint_same(ck, chain[2]), "the LRU stamp differs");
+        ck = chain[2]; ck.pinned = false;
+        check(!conversation_checkpoint_same(ck, chain[2]), "the pin differs");
+        ck = chain[2]; ck.slot_turn = true;
+        check(!conversation_checkpoint_same(ck, chain[2]), "the slot turn mark differs");
+        SavedConversation a = image({1, 2, 3});
+        a.kv.resize(2);
+        a.kv[1].k.resize(100, 3);
+        a.kv[1].cells = 64;
+        a.checkpoints.push_back(chain[0]);
+        a.stage_images.push_back(image({1, 2, 3}));
+        a.stage_images[0].kv.resize(1);
+        a.stage_images[0].kv[0].pooled.resize(50, 2);
+        SavedConversation b = a;
+        b.kv[1].k = ConversationBuffer();   // grown in two steps: other segment capacities, the same content
+        b.kv[1].k.resize(50, 3);
+        b.kv[1].k.resize(100, 3);
+        b.checkpoints[0].gdn.reserve(4096);
+        check(conversation_image_same(a, b), "an image is the same as its copy");
+        b.stage_images[0].kv[0].pooled.visit(49, 1, [](uint8_t* p, size_t, size_t) { *p ^= 1; return true; });
+        check(!conversation_image_same(a, b), "a later stage's K/V byte differs");
+        b = a; b.kv[1].cells = 128;
+        check(!conversation_image_same(a, b), "the K/V geometry differs");
+        b = a; b.checkpoints[0].tails[3] ^= 1;
+        check(!conversation_image_same(a, b), "a checkpoint byte differs");
+        b = a; b.live.ids.push_back(4);
+        check(!conversation_image_same(a, b), "the live tokens differ");
+        b = a; b.cvec = !b.cvec;
+        check(!conversation_image_same(a, b), "the control vector mode differs");
+        b = a; b.draftless = true;
+        check(!conversation_image_same(a, b), "the draftless mark differs");
+    }
+    {
+        // a capture that did not start puts the retained K/V back as it was taken
+        ConversationCache cache(1 << 20, 4);
+        std::vector<ConversationKv> kv(1);
+        kv[0].k.resize(1000, 1);
+        cache.retain(std::move(kv), 40, {}, {1, 2, 3});
+        cache.limit_reuse(30);
+        const size_t held = cache.retained_bytes();
+        auto r = cache.take_reuse();
+        check(cache.retained_bytes() == 0 && r.unchanged_tokens == 30 && r.captured_tokens == 40, "take_reuse takes them");
+        cache.restore_reuse(std::move(r));
+        check(cache.retained_bytes() == held && cache.budget() == (1u << 20), "restore_reuse puts them back");
+        const auto again = cache.take_reuse();
+        check(again.unchanged_tokens == 30 && again.captured_tokens == 40 && again.kv.size() == 1 &&
+              again.kv[0].k.size() == 1000 && again.ids == std::vector<int32_t>{1, 2, 3}, "with the same extents");
     }
     {
         // #1503, the cross-conversation leak: the retained K/V of a restored conversation must never be reused to
@@ -744,6 +861,303 @@ int main() {
         // what drop_superseded does with the slot's chain (the park this rule prevents): the root goes
         check(cache.drop_superseded(slot_ids, {}, slot_chain, true) == 1 && cache.size() == 0,
               "the slot's chain supersedes the richer copy");
+    }
+    {
+        // STRATA_SUPERSEDE_PREFIX: with STRATA_SLOT_CKPT_MOVE the parked chains hold the shared root only.  The chain
+        // rule drops every conversation sharing that root; the prefix rule keeps them
+        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
+        auto fill = [&](ConversationCache& cache) {
+            for (int32_t u = 0; u < 3; ++u) {
+                SavedConversation other = image({1, 2, 3, 4, 100 + u, 101 + u});
+                other.checkpoints = {cp({1, 2, 3, 4})};
+                check(cache.put(std::move(other)), "park a conversation sharing the system prompt");
+            }
+        };
+        SavedConversation outgoing = image({1, 2, 3, 4, 200, 201, 202});
+        outgoing.checkpoints = {cp({1, 2, 3, 4})};
+        ConversationCache chain(1 << 20, 8), prefix(1 << 20, 8);
+        prefix.set_supersede_prefix(true);
+        fill(chain);
+        fill(prefix);
+        SavedConversation o1 = outgoing, o2 = outgoing;
+        check(chain.put(std::move(o1)) && chain.size() == 1 && chain.superseded() == 3,
+              "the chain rule drops every conversation that shares the root (critique A2)");
+        check(prefix.put(std::move(o2)) && prefix.size() == 4 && prefix.superseded() == 0,
+              "the prefix rule keeps them: a root alone supersedes nothing");
+    }
+    {
+        // the prefix rule's drops: this conversation earlier (its live tokens start the outgoing ones), a deeper
+        // checkpoint than the outgoing root that starts them; kept: a branch, a pinned entry, the other steering mode,
+        // another picture
+        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
+        ConversationCache cache(1 << 20, 16);
+        cache.set_supersede_prefix(true);
+        SavedConversation stripped = image({1, 2, 3, 4, 10, 99, 98});  // turn t-1, its reply rendered otherwise
+        stripped.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10})};
+        cache.put(std::move(stripped));
+        SavedConversation earlier = image({1, 2, 3, 4, 10, 11});      // turn t-1 with its reply
+        earlier.checkpoints = {cp({1, 2, 3, 4, 10})};                  // ({..10} is its root: `stripped` stays)
+        cache.put(std::move(earlier));
+        SavedConversation branch = image({1, 2, 3, 4, 50, 51});        // another turn after the root
+        branch.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 50})};
+        cache.put(std::move(branch));
+        SavedConversation pinned = image({1, 2, 3, 4, 10});
+        pinned.checkpoints = {cp({1, 2, 3, 4, 10})};
+        pinned.checkpoints[0].pinned = true;
+        cache.put(std::move(pinned));
+        cache.put(image({1, 2, 3, 4, 10, 11}, false));                  // the other steering mode
+        SavedConversation picture = image({1, 2, 3, 4, 10, 11});
+        picture.live.imgs = {{2, 77}};
+        cache.put(std::move(picture));
+        check(cache.size() == 6 && cache.superseded() == 0, "six entries, none superseded yet");
+        // a batch slot's image of turn t: its live tokens include the reply, its chain is the turn checkpoint only
+        SavedConversation slot = image({1, 2, 3, 4, 10, 11, 12, 13, 14});
+        slot.checkpoints = {cp({1, 2, 3, 4, 10, 11, 12})};
+        // (#4420 asked first: the entry it drops, `earlier`, holds {..10}, which the slot's chain does not)
+        check(cache.supersedes_richer(slot.live.ids, {}, slot.checkpoints, true),
+              "a slot image that would drop a copy with a checkpoint it lacks is seen (prefix rule)");
+        {
+            std::vector<ConversationCheckpoint> along = slot.checkpoints;
+            along.push_back(cp({1, 2, 3, 4, 10}));
+            check(!cache.supersedes_richer(slot.live.ids, {}, along, true), "not when its chain holds that checkpoint");
+        }
+        check(cache.put(std::move(slot)), "park the slot image");
+        // `earlier` goes (its live tokens are a prefix); `stripped` stays: its deepest checkpoint {..10} is not deeper
+        // than the outgoing chain's shallowest, {..12}
+        check(cache.superseded() == 1 && cache.size() == 6, "this conversation a turn back goes (its live tokens start the new ones)");
+        SavedConversation main = image({1, 2, 3, 4, 10, 11, 12, 13, 14, 15});
+        main.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10, 11, 12})};
+        // the slot image's turn checkpoint (marked slot_turn) is not a richer checkpoint the next image must hold
+        cache.take(cache.index_of(cache.best(std::vector<int32_t>{1, 2, 3, 4, 10, 11, 12, 13, 14, 99}, {}, true).serial));
+        SavedConversation again = image({1, 2, 3, 4, 10, 11, 12, 13, 14});
+        again.checkpoints = {cp({1, 2, 3, 4, 10, 11, 12})};
+        again.checkpoints[0].slot_turn = true;
+        check(cache.put(std::move(again)), "the slot image again, its turn checkpoint marked");
+        check(!cache.supersedes_richer(main.live.ids, {}, {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10})}, true),
+              "a slot turn checkpoint does not count as richer");
+        check(cache.put(std::move(main)), "park a main-session image with the root and a deeper checkpoint");
+        // now: the slot image (live a prefix) and `stripped` ({..10} deeper than the root {1..4}, a prefix) go;
+        // `branch` ({..50} not a prefix), `pinned`, the other mode and the picture stay
+        check(cache.superseded() == 3 && cache.size() == 5, "the slot image and the copy with a deeper checkpoint go");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 4, 50, 51, 52}, {}, true).tokens == 6, "the branch stays");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 4, 10, 11, 12}, {}, false).tokens == 6, "the other mode stays");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 4, 10, 11, 12}, {{2, 77}}, true).tokens == 6, "the picture stays");
+    }
+    {   // STRATA_CKPT_POOL: a recycled checkpoint keeps its state vectors but none of its marks, slot_turn included
+        ConversationCheckpoint c;
+        c.ids = {1, 2, 3};
+        c.imgs = {{1, 9}};
+        c.gdn.resize(32, 5);
+        c.used = 7; c.pinned = true; c.slot_turn = true; c.dev_tag = 11;
+        ConversationCheckpoint part = c;
+        c.stage_parts = {part, part};
+        conversation_checkpoint_clear_marks(c);
+        check(c.ids.empty() && c.imgs.empty() && c.used == 0 && !c.pinned && !c.slot_turn && c.dev_tag == 0,
+              "a recycled checkpoint has no tokens, pictures, VRAM tag or marks (slot_turn too)");
+        check(c.gdn.size() == 32, "its running-state vectors are kept for the next save");
+        bool parts_clear = c.stage_parts.size() == 2;
+        for (const auto& p : c.stage_parts)
+            parts_clear = parts_clear && p.ids.empty() && p.imgs.empty() && p.used == 0 && !p.pinned && !p.slot_turn &&
+                          p.dev_tag == 0 && p.gdn.size() == 32;
+        check(parts_clear, "its stage parts are cleared alike, their vectors kept");
+        // a main-session checkpoint saved into it is not taken for a slot's turn checkpoint (left out of a chain)
+        std::vector<ConversationCheckpoint> chain{c};
+        chain[0].ids = {1, 2};
+        check(conversation_checkpoints_stage_copy(chain, 2, 0, true).size() == 1,
+              "a reused checkpoint stays in a slot image's chain");
+    }
+    {
+        // the prefix rule keeps the guarded (borrowed) donor, as the chain rule does
+        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
+        ConversationCache cache(1 << 20, 8);
+        cache.set_supersede_prefix(true);
+        SavedConversation donor = image({1, 2, 3, 4, 5});
+        donor.checkpoints = {cp({1, 2, 3})};
+        cache.put(std::move(donor));
+        const uint64_t serial = cache.best(std::vector<int32_t>{1, 2, 3, 4, 5, 6}, {}, true).serial;
+        cache.guard(serial);
+        check(cache.drop_superseded({1, 2, 3, 4, 5, 6}, {}, {}, true) == 0 && cache.size() == 1, "the guarded donor stays");
+        cache.unguard();
+        check(cache.drop_superseded({1, 2, 3, 4, 5, 6}, {}, {}, true) == 1 && cache.size() == 0, "unguarded it goes");
+    }
+    {
+        // STRATA_PARK_BORROW: borrows()' `shallow` rule (less than half of the entry), beside upstream's own
+        auto cp = [](std::vector<int32_t> ids, bool pinned = false) {
+            ConversationCheckpoint c; c.ids = std::move(ids); c.pinned = pinned; return c;
+        };
+        auto seq = [](int32_t from, int32_t to) { std::vector<int32_t> v; for (int32_t i = from; i < to; ++i) v.push_back(i); return v; };
+        auto parked = [&](std::vector<int32_t> live, std::vector<ConversationCheckpoint> cks) {
+            SavedConversation e = image({});
+            e.live.ids = std::move(live);
+            e.checkpoints = std::move(cks);
+            return e;
+        };
+        ConversationCache cache(1 << 26, 4);
+        check(cache.put(parked(seq(0, 20), {cp(seq(0, 4)), cp(seq(0, 9)), cp(seq(0, 10)), cp(seq(0, 12))})), "park E");
+        const ConversationCache::Match base = cache.best(std::vector<int32_t>{0, 1, 2, 3, 99}, {}, true);
+        auto at = [&](int64_t tokens, bool live = false) {
+            ConversationCache::Match m = base; m.tokens = tokens; m.live = live; return m;
+        };
+        check(base.tokens == 4 && cache.borrows(at(4), true), "a shallow root, far from the end, is borrowed");
+        check(cache.borrows(at(9), true), "2 * 9 < 20 and below the deepest checkpoint: borrowed");
+        check(!cache.borrows(at(10), true) && cache.borrows(at(10)),
+              "half the conversation (2 * 10 == 20) is taken with `shallow`, borrowed without (upstream's rule)");
+        check(!cache.borrows(at(12), true) && !cache.borrows(at(12)), "the deepest checkpoint (a re-render) is taken");
+        check(!cache.borrows(at(4, true), true), "the live end is the conversation going on: taken");
+        check(!cache.borrows(at(0), true), "no match, nothing to borrow");
+        // the production case (log rel 2001 / 254744): a sibling on the 8192 root borrows the main agent's 132362
+        // tokens; the main agent's own next turn at its message-boundary checkpoint 132245 takes it
+        ConversationCache big(1 << 30, 4);
+        check(big.put(parked(seq(0, 132362), {cp(seq(0, 8192)), cp(seq(0, 122880)), cp(seq(0, 132245)), cp(seq(0, 132302))})),
+              "park the main agent");
+        std::vector<int32_t> sib = seq(0, 8192); sib.push_back(-1);
+        std::vector<int32_t> main_turn = seq(0, 132245); main_turn.push_back(-1);
+        check(big.borrows(big.best(sib, {}, true), true), "a subagent on the shared 8192 root borrows");
+        check(!big.borrows(big.best(main_turn, {}, true), true), "the main agent's next turn takes its image");
+    }
+    {
+        // STRATA_PARK_BORROW on a layer split: put_back's bookkeeping - LRU place, accounting, slot count, budget, supersede
+        auto cp = [](std::vector<int32_t> ids, bool pinned = false) {
+            ConversationCheckpoint c; c.ids = std::move(ids); c.pinned = pinned; return c;
+        };
+        auto conv = [&](int32_t tag) {   // a 6-token conversation with a 2-token root of its own
+            SavedConversation s = image({tag, tag, 1, 2, 3, 4});
+            s.checkpoints = {cp({tag, tag})};
+            return s;
+        };
+        auto holds = [](const ConversationCache& c, int32_t tag) {
+            return c.best(std::vector<int32_t>{tag, tag, 1, 2, 3, 4, 5}, {}, true).live;
+        };
+        auto root = [](const ConversationCache& c, int32_t tag) { return c.best(std::vector<int32_t>{tag, tag, 7}, {}, true); };
+        {   // the LRU place: A B C parked, B borrowed, D parks while B is out, B back between A and C
+            ConversationCache cache(1 << 26, 8);
+            check(cache.put(conv(10)) && cache.put(conv(20)) && cache.put(conv(30)), "park A B C");
+            const size_t before = cache.bytes();
+            const auto m = root(cache, 20);
+            SavedConversation b = cache.take(m.index);
+            check(m.serial != 0 && cache.size() == 2, "B is taken, its identity in the match");
+            cache.retain(std::vector<ConversationKv>(1), 3);
+            check(cache.put(conv(40)), "the outgoing D parks while B is out");
+            const size_t d_bytes = conv(40).bytes();
+            check(cache.put_back(std::move(b), m.serial) && cache.put_backs() == 1, "B goes back");
+            check(cache.size() == 4 && cache.bytes() == before + d_bytes && cache.retained_bytes() == 0,
+                  "accounted again, and the retained K/V is gone");
+            check(cache.superseded() == 0 && cache.evictions() == 0, "nothing dropped or evicted");
+            const auto again = root(cache, 20);
+            check(again.tokens == 2 && again.serial == m.serial, "B's root matches again, B keeps its identity");
+            const auto mc = root(cache, 30);
+            check(cache.put_back(cache.take(mc.index), mc.serial), "C borrowed and back as well");
+            check(cache.put_back(conv(20), 0), "an image that was never parked (no serial) goes to the young end");
+            // eviction order now: A, B, C, D, B'
+            check(cache.evict_oldest() && !holds(cache, 10), "A, the oldest, goes first");
+            check(cache.evict_oldest() && holds(cache, 30) && holds(cache, 40), "then B, which kept its place");
+            check(cache.evict_oldest() && !holds(cache, 30) && holds(cache, 40), "then C, which kept its place");
+            check(cache.evict_oldest() && !holds(cache, 40) && holds(cache, 20), "then D, then the young B'");
+        }
+        {   // a full cache: B back evicts the oldest other entry; a donor older than all others is the one to go
+            ConversationCache cache(1 << 26, 3);
+            check(cache.put(conv(10)) && cache.put(conv(20)) && cache.put(conv(30)), "park A B C in 3 slots");
+            auto mb = root(cache, 20);
+            SavedConversation b = cache.take(mb.index);
+            check(cache.put(conv(40)) && cache.size() == 3 && cache.evictions() == 0, "D takes B's slot");
+            check(cache.put_back(std::move(b), mb.serial) && cache.size() == 3 && cache.evictions() == 1, "B back, one evicted");
+            check(!holds(cache, 10) && holds(cache, 20) && holds(cache, 30) && holds(cache, 40), "A, the oldest, went");
+            mb = root(cache, 20);
+            SavedConversation oldest = cache.take(mb.index);
+            check(cache.put(conv(50)), "E parks while B is out again");
+            check(!cache.put_back(std::move(oldest), mb.serial) && cache.size() == 3 && cache.evictions() == 2,
+                  "B, older than C D E, is the one the slot count evicts");
+            check(!holds(cache, 20) && holds(cache, 30) && holds(cache, 40) && holds(cache, 50), "C D E stay");
+            check(cache.put_backs() == 1, "only the put-back that stayed is counted");
+        }
+        {   // the budget: B back makes room the same way (oldest first)
+            const size_t one = conv(10).bytes();
+            ConversationCache cache(3 * one, 8);
+            check(cache.put(conv(10)) && cache.put(conv(20)) && cache.put(conv(30)), "park A B C in 3 images' room");
+            const auto mb = root(cache, 20);
+            SavedConversation b = cache.take(mb.index);
+            check(cache.put(conv(40)) && cache.evictions() == 0, "D fits in B's room");
+            check(cache.put_back(std::move(b), mb.serial) && cache.evictions() == 1 && cache.bytes() <= 3 * one,
+                  "B back within the budget, A evicted");
+            check(!holds(cache, 10) && holds(cache, 20), "A went, B stayed");
+        }
+        {   // what parked while it was out supersedes it: the same conversation went on elsewhere
+            ConversationCache cache(1 << 26, 8);
+            cache.set_supersede_prefix(true);
+            check(cache.put(conv(10)) && cache.put(conv(20)), "park A B");
+            const auto ma = root(cache, 10);
+            SavedConversation a = cache.take(ma.index);
+            SavedConversation on = image({10, 10, 1, 2, 3, 4, 5, 6});   // A's conversation, two tokens on
+            on.checkpoints = {cp({10, 10})};
+            check(cache.put(std::move(on)) && cache.superseded() == 0, "A going on parks while A is out");
+            check(!cache.put_back(std::move(a), ma.serial) && cache.superseded() == 1 && cache.size() == 2,
+                  "A is not parked again: superseded, as if it had stayed");
+            check(cache.put_backs() == 0 && holds(cache, 20), "B untouched");
+            // an entry parked after B that does not continue it does not supersede it
+            const auto mb = root(cache, 20);
+            SavedConversation b = cache.take(mb.index);
+            check(cache.put_back(std::move(b), mb.serial) && cache.superseded() == 1, "B back: nothing parked after it holds it");
+        }
+        {   // a donor beside pinned entries only: it cannot stay
+            ConversationCache cache(1 << 26, 2);
+            SavedConversation x = conv(10);
+            x.checkpoints.push_back(cp({10, 10, 1, 2}, true));
+            check(cache.put(std::move(x)), "park X with a pinned prefix");
+            const auto mx = root(cache, 10);
+            SavedConversation xb = cache.take(mx.index);
+            SavedConversation p2 = conv(20); p2.checkpoints[0].pinned = true;
+            SavedConversation p3 = conv(30); p3.checkpoints[0].pinned = true;
+            check(cache.put(std::move(p2)) && cache.put(std::move(p3)), "two pinned entries fill both slots");
+            check(!cache.put_back(std::move(xb), mx.serial) && cache.size() == 2 && cache.evictions() == 0,
+                  "only pinned ones beside it: X goes, nothing evicted");
+            check(holds(cache, 20) && holds(cache, 30) && !holds(cache, 10), "the pinned entries stay");
+        }
+        {   // a disabled cache parks nothing back
+            ConversationCache off(0, 4);
+            check(!off.put_back(conv(10), 0) && off.size() == 0, "disabled: not parked");
+        }
+    }
+    {
+        // STRATA_PARK_BORROW on a layer split: the borrower's checkpoints, copied (conversation_borrow_checkpoints)
+        auto cp = [](std::vector<int32_t> ids, uint8_t mark) {
+            ConversationCheckpoint c; c.ids = std::move(ids); c.gdn.resize(16, mark); return c;
+        };
+        SavedConversation d = image({1, 2, 3, 4, 5, 6, 7, 8, 9});
+        d.checkpoints = {cp({1, 2}, 1), cp({1, 2, 3, 4}, 2), cp({1, 2, 3, 4, 5, 6}, 3)};
+        auto upto4 = [](const ConversationCheckpoint& c) { return c.ids.size() <= 4; };
+        std::vector<ConversationCheckpoint> out{cp({9}, 9)};
+        check(conversation_borrow_checkpoints(d, upto4, out) && out.size() == 2 && out[0].ids.size() == 2 &&
+              out[1].ids.size() == 4 && out[1].gdn[0] == 2 && out[0].stage_parts.empty(),
+              "one GPU: the checkpoints up to the resume point, in order, nothing else");
+        check(d.checkpoints.size() == 3 && d.checkpoints[1].gdn.size() == 16, "the donor keeps all of its own");
+        // a layer split: each stage image's chain index-aligned with the first's; the copies carry their parts
+        SavedConversation s = d;
+        for (uint8_t k = 0; k < 2; ++k) {
+            SavedConversation si;
+            si.checkpoints = {cp({1, 2}, (uint8_t) (10 * (k + 1) + 1)), cp({1, 2, 3, 4}, (uint8_t) (10 * (k + 1) + 2)),
+                              cp({1, 2, 3, 4, 5, 6}, (uint8_t) (10 * (k + 1) + 3))};
+            s.stage_images.push_back(std::move(si));
+        }
+        check(conversation_borrow_checkpoints(s, upto4, out) && out.size() == 2, "a layer split: two copied");
+        bool parts = true;
+        for (size_t j = 0; j < out.size(); ++j) {
+            parts = parts && out[j].stage_parts.size() == 2 && out[j].gdn[0] == (uint8_t) (j + 1);
+            for (size_t k = 0; k < 2 && parts; ++k)
+                parts = out[j].stage_parts[k].gdn[0] == (uint8_t) (10 * (k + 1) + j + 1) &&
+                        out[j].stage_parts[k].ids == out[j].ids;
+        }
+        check(parts, "each copy carries its own stage parts, index-aligned");
+        check(s.stage_images[0].checkpoints.size() == 3 && s.stage_images[1].checkpoints[2].gdn[0] == 23,
+              "the donor's stage chains are untouched");
+        SavedConversation bad = s;
+        bad.stage_images[1].checkpoints.pop_back();
+        out = {cp({9}, 9)};
+        check(!conversation_borrow_checkpoints(bad, upto4, out) && out.empty(), "stage chains that do not line up: none");
+        SavedConversation swapped = s;
+        std::swap(swapped.stage_images[0].checkpoints[0], swapped.stage_images[0].checkpoints[1]);
+        check(!conversation_borrow_checkpoints(swapped, upto4, out) && out.empty(), "parts of other checkpoints: none");
+        check(conversation_borrow_checkpoints(d, [](const ConversationCheckpoint&) { return false; }, out) && out.empty(),
+              "nothing on the path: none, and that is no failure");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

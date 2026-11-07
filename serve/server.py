@@ -874,10 +874,19 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
 class ConvCacheLog:
     """#596: the engine's conversation cache as its log tells it (the engine writes "strata serve: conversation
     cache: parked N tokens ...; parked=P bytes=B evictions=E" and "restored N tokens ...; parked=P bytes=B" to stderr,
-    which is the log): read on from where it was last read, from the start of the engine's current run."""
-    EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
+    which is the log): read on from where it was last read, from the start of the engine's current run.  A borrow is
+    its own line - "borrowed N tokens from a parked conversation, which stays parked, ...; parked=P bytes=B" (one
+    GPU), and with STRATA_PARK_BORROW=1 on a layer split "borrowed N of a parked M-token conversation ...; parked=P
+    bytes=B" - and with that switch a restore line names the donor ("restored N of M tokens"): all count as restores,
+    a borrow also as one of "borrows"."""
+    EVENT = re.compile(r"conversation cache: (parked|skipped|restored|borrowed) (\d+)"
+                       r"(?: of (?:a parked )?\d+(?:-token conversation)?)?(?: tokens)?.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
+    # STRATA_CONV_TIER_DIR (the disk tier): "conversation tier: <event>; files=F parts=P disk_bytes=D written_today=W
+    # budget=B budget_left=L spills=S ... restores=R misses=M drops_budget=X ..." - every counter after the event
+    TIER = re.compile(r"conversation tier: (.*?); (files=\d+.*)$")
+    TIER_FIELD = re.compile(r"(\w+)=(\d+)")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
 
     def __init__(self):
@@ -886,7 +895,7 @@ class ConvCacheLog:
         self.reset()
 
     def reset(self):
-        self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
+        self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "borrows": 0, "last_event": None,
                       "last_tokens": None, "last_at": None}
 
     def poll(self, path, start) -> dict:
@@ -916,6 +925,13 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
+            if "conversation tier:" in line:              # (only with the tier on: "tier" is absent otherwise)
+                m = self.TIER.search(line)
+                if m:
+                    tier = {k: int(v) for k, v in self.TIER_FIELD.findall(m.group(2))}
+                    tier["last_event"], tier["last_at"] = m.group(1), now
+                    self.state["tier"] = tier
+                continue
             if "conversation cache:" not in line:
                 continue
             m = self.EVENT.search(line)
@@ -926,6 +942,8 @@ class ConvCacheLog:
                     st["evictions"] = int(m.group(5))
                 if m.group(1) != "skipped":
                     st["parks" if m.group(1) == "parked" else "restores"] += 1
+                    if m.group(1) == "borrowed":
+                        st["borrows"] += 1
                     st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
                 continue
             m = self.DROPPED.search(line)

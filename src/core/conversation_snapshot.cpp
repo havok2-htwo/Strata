@@ -232,7 +232,11 @@ bool park_async_on() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    static const bool on = [] { const char* v = std::getenv("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
+    // (STRATA_PARK_CAPTURE: the serve loop's own capture runs instead, conversation_park_capture_env)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PARK_ASYNC");
+        return v != nullptr && v[0] == '1' && !conversation_park_capture_env();
+    }();
     return on;
 #endif
 }
@@ -379,6 +383,46 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (reused_bytes) *reused_bytes += keep;
     }
     return true;
+}
+
+bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                          int64_t upto, bool index, std::string& error,
+                          int64_t unchanged_tokens, size_t* reused_bytes, const ConversationCapture& how) {
+    if (how.plain()) return conversation_kv_save(image, st, g, upto, index, error, unchanged_tokens, reused_bytes);
+    // STRATA_PARK_CAPTURE: the same bytes as above, copied on this thread alone through StagedCopy (staged or stoppable,
+    // or straight); never into STRATA_PARK_ASYNC's process-wide stage or VRAM slots, which belong to the serve thread
+    conversation_detail::StagedCopy staged(how.staging, how.staging_bytes, how.cancel);
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (!valid(st, l, upto, error)) return false;
+    if (unchanged_tokens < 0 || unchanged_tokens > upto || unchanged_tokens > image.cells) {
+        error = "conversation snapshot: invalid unchanged prefix";
+        return false;
+    }
+    const int64_t whole_cells = (unchanged_tokens / l.page_size) * l.page_size;
+    image.format = l.format;
+    image.cells = l.cells;
+    image.heads = g.n_head_kv;
+    image.head_dim = g.head_dim;
+    image.page_size = l.page_size;
+    image.pooled_rows = l.pooled_rows;
+    image.idx_dim = g.idx_key_dim;
+    image.dev_tag = 0;
+    const auto src = pools(st);
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    for (size_t i = 0; i < dst.size(); ++i) {
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+                                  : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+        if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        dst[i]->resize(sizes[i]);
+        if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                if (n && !src[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+                return staged.copy(p, static_cast<const uint8_t*>(src[i]) + at, n, error);
+            })) return false;
+        if (reused_bytes) *reused_bytes += keep;
+    }
+    return staged.finish(error);
 }
 
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,

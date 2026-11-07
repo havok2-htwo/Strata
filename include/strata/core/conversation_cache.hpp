@@ -9,7 +9,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -24,7 +27,9 @@ struct ConversationImageKey {
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
-    std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
+    // the running state: ConversationBytes is std::vector<uint8_t> with the parked state's allocator (STRATA_CONV_MMAP,
+    // conversation_alloc.hpp); the gdn recurrence alone is ~30 MB a stage
+    ConversationBytes gdn, ple, tails, dead, block_pos;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     // STRATA_CKPT_VRAM_SLOTS: the tag of the device copy of `gdn` (0: none).  Set by conversation_checkpoint_save, the
     // only writer of a checkpoint's GDN bytes besides a whole copy (which keeps them equal, so it keeps the tag).
@@ -33,6 +38,10 @@ struct ConversationCheckpoint {
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
     // mark only: it is not in the session file, a request that pins the same prefix again sets it.
     bool pinned = false;
+    // STRATA_SLOT_PARK: the turn checkpoint a batch slot's conversation was parked with (its own, not one of the chain
+    // it was admitted with).  Once that conversation goes on, the next slot image of it does not carry this one along
+    // (it holds the new turn's).  A run-time mark only, not in the session file.
+    bool slot_turn = false;
     // --prefill-pipe on a layer split: the plan a prompt segment [from, to) is read in - its chunk (0: none), the loan
     // its buffers were laid out for (which experts the prompt reads in place and which it streams: that sets bits
     // too), the pipe value it was planned with, whether it is one chunk and whether the plan changed the buffers'
@@ -126,6 +135,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
             part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned;
+            part.slot_turn = c.slot_turn;
             out.parts[k].push_back(std::move(part));
         }
     }
@@ -171,6 +181,45 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     return true;
 }
 
+/// What conversation_checkpoints_split(checks, stages) puts in stage `k`'s list (0: `stage0`, k >= 1: `parts[k - 1]`),
+/// COPIED, so `checks` stays as it is: a capture that runs beside the serve loop (STRATA_PARK_CAPTURE) reads the chain
+/// while the loop may read it too.  Without a split (stages == 0) every checkpoint as it is.  `without_slot_turn`:
+/// the ones marked slot_turn are left out (STRATA_SLOT_PARK: the chain a batch slot's image takes along).
+inline std::vector<ConversationCheckpoint> conversation_checkpoints_stage_copy(
+        const std::vector<ConversationCheckpoint>& checks, size_t stages, size_t k, bool without_slot_turn = false) {
+    std::vector<ConversationCheckpoint> out;
+    if (stages == 0) {
+        if (!without_slot_turn) {
+            out = checks;
+            return out;
+        }
+        size_t n = 0;
+        for (const auto& c : checks) n += c.slot_turn ? 0 : 1;
+        out.reserve(n);
+        for (const auto& c : checks)
+            if (!c.slot_turn) out.push_back(c);
+        return out;
+    }
+    if (k > stages) return out;
+    size_t whole = 0;
+    for (const auto& c : checks) whole += c.stage_parts.size() == stages && !(without_slot_turn && c.slot_turn) ? 1 : 0;
+    out.reserve(whole);
+    for (const auto& c : checks) {
+        if (c.stage_parts.size() != stages || (without_slot_turn && c.slot_turn)) continue;
+        const ConversationCheckpoint& state = k == 0 ? c : c.stage_parts[k - 1];
+        ConversationCheckpoint part;
+        part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned; part.slot_turn = c.slot_turn;
+        part.gdn = state.gdn; part.ple = state.ple; part.tails = state.tails; part.dead = state.dead;
+        part.block_pos = state.block_pos;
+        if (k == 0) {   // stage0 is the checkpoint itself in split: its prompt plan and VRAM copy tag too
+            part.plan = c.plan;
+            part.dev_tag = c.dev_tag;
+        }
+        out.push_back(std::move(part));
+    }
+    return out;
+}
+
 struct SavedConversation {
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
@@ -182,6 +231,11 @@ struct SavedConversation {
     bool cvec = true;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+    /// The engine runs a drafter, but this image holds no draft-layer K/V: a batch slot's conversation
+    /// (STRATA_SLOT_PARK; slots in pipelined groups draft nothing).  It is validated and restored without the draft
+    /// layer, whose K/V below it then stays as it was - as after a slot's give-back: drafts may differ, tokens never.
+    /// A run-time mark only, not in a session file.
+    bool draftless = false;
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
@@ -203,6 +257,74 @@ struct SavedConversation {
         return n;
     }
 };
+
+/// Every byte, id and mark of two checkpoints alike (stage parts too); vector capacities and VRAM copy tags aside.
+inline bool conversation_checkpoint_same(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+    if (a.ids != b.ids || a.imgs != b.imgs || a.gdn != b.gdn || a.ple != b.ple || a.tails != b.tails ||
+        a.dead != b.dead || a.block_pos != b.block_pos || a.used != b.used || a.pinned != b.pinned ||
+        a.slot_turn != b.slot_turn ||
+        a.stage_parts.size() != b.stage_parts.size()) return false;
+    for (size_t i = 0; i < a.stage_parts.size(); ++i)
+        if (!conversation_checkpoint_same(a.stage_parts[i], b.stage_parts[i])) return false;
+    return true;
+}
+/// A dropped checkpoint made ready for reuse (STRATA_CKPT_POOL): its tokens, pictures, VRAM copy tag and every run-time
+/// mark cleared (stage parts too), its running-state vectors kept for the next save to write into.  slot_turn is
+/// cleared too: a recycled slot-turn checkpoint taken for a main-session save was otherwise left out of slot chains.
+inline void conversation_checkpoint_clear_marks(ConversationCheckpoint& c) {
+    c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0; c.slot_turn = false;
+    for (ConversationCheckpoint& part : c.stage_parts) conversation_checkpoint_clear_marks(part);
+}
+inline bool conversation_kv_same(const ConversationKv& a, const ConversationKv& b) {
+    return a.format == b.format && a.cells == b.cells && a.heads == b.heads && a.head_dim == b.head_dim &&
+           a.page_size == b.page_size && a.pooled_rows == b.pooled_rows && a.idx_dim == b.idx_dim &&
+           a.k == b.k && a.v == b.v && a.k_scale == b.k_scale && a.v_scale == b.v_scale && a.pooled == b.pooled;
+}
+/// Two parked images alike in every byte (STRATA_PARK_CAPTURE_VERIFY: a capture against another of the same state).
+inline bool conversation_image_same(const SavedConversation& a, const SavedConversation& b) {
+    if (a.geometry != b.geometry || a.layer_lo != b.layer_lo || a.layer_hi != b.layer_hi || a.cvec != b.cvec ||
+        a.draftless != b.draftless || !conversation_checkpoint_same(a.live, b.live) || a.checkpoints.size() != b.checkpoints.size() ||
+        a.kv.size() != b.kv.size() || a.stage_images.size() != b.stage_images.size()) return false;
+    for (size_t i = 0; i < a.checkpoints.size(); ++i)
+        if (!conversation_checkpoint_same(a.checkpoints[i], b.checkpoints[i])) return false;
+    for (size_t i = 0; i < a.kv.size(); ++i)
+        if (!conversation_kv_same(a.kv[i], b.kv[i])) return false;
+    for (size_t i = 0; i < a.stage_images.size(); ++i)
+        if (!conversation_image_same(a.stage_images[i], b.stage_images[i])) return false;
+    return true;
+}
+
+// STRATA_PARK_BORROW on a layer split: the checkpoints a borrower gets of the donor image `e`, copied (the donor
+// keeps its own): the ones `keep` accepts (the caller's: at or below the resume point and on the prompt's path).
+// With a layer split each comes with its stage parts, the same index of every stage image's chain (a restored image
+// holds them index-aligned, as conversation_checkpoints_merge expects of a whole image), and they are merged into
+// the checkpoint layout the session runs with.  False (and `out` empty): the stage chains do not line up, or a copy
+// failed for memory - the caller then has no checkpoint and must not borrow: it takes the image instead (the take
+// moves the checkpoints and allocates nothing), so the copy runs before the borrow/take branch is chosen.
+template<class Keep>
+bool conversation_borrow_checkpoints(const SavedConversation& e, Keep&& keep, std::vector<ConversationCheckpoint>& out) {
+    out.clear();
+    try {
+        if (e.stage_images.empty()) {
+            for (const auto& c : e.checkpoints)
+                if (keep(c)) out.push_back(c);
+            return true;
+        }
+        for (const auto& si : e.stage_images)
+            if (si.checkpoints.size() != e.checkpoints.size()) return false;
+        ConversationCheckpointSplit cs;
+        cs.parts.resize(e.stage_images.size());
+        for (size_t j = 0; j < e.checkpoints.size(); ++j) {
+            if (!keep(e.checkpoints[j])) continue;
+            cs.stage0.push_back(e.checkpoints[j]);
+            for (size_t k = 0; k < e.stage_images.size(); ++k) cs.parts[k].push_back(e.stage_images[k].checkpoints[j]);
+        }
+        return conversation_checkpoints_merge(std::move(cs), out);
+    } catch (const std::bad_alloc&) {
+        out.clear();
+        return false;
+    }
+}
 
 /// `c` holds the state `ids` (with `images`) describes, or a continuation of it: its tokens start with `ids` and
 /// its pictures below ids.size() are exactly `images`.  What an idle batch slot holds is then parked already (or
@@ -281,6 +403,10 @@ public:
         if (reuse_.unchanged_tokens <= 0) reuse_ = {};
     }
     ConversationKvReuse take_reuse() { return std::exchange(reuse_, {}); }
+    /// Puts back what take_reuse() / take_reuse_for() returned when nothing used it (a capture that did not start):
+    /// the same pages and extents, as if they had never been taken.
+    void restore_reuse(ConversationKvReuse&& reuse) { reuse_ = std::move(reuse); }
+    size_t budget() const { return budget_; }
     // The retained K/V for parking `live`: limited to the prefix `live` shares with the conversation it was captured
     // from, and nothing when they share none.  Without this a park after a batch slot gave its conversation back to the
     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
@@ -348,8 +474,12 @@ public:
     // re-rendered the last reply), whose tail is stale: that is still taken.  So is a match that reaches a pinned
     // shared prefix (pin=N): a borrow copies the checkpoints up to the match, and taking it instead keeps one
     // conversation holding the pin, as pin=N expects.
-    bool borrows(const Match& m) const {
+    // `shallow` (STRATA_PARK_BORROW=1): also less than half of the entry (2 * match < its live length), so the
+    // conversation re-rendering a few dozen tokens before its end still takes - the deepest-checkpoint rule alone
+    // would keep a stale copy behind every such turn.
+    bool borrows(const Match& m, bool shallow = false) const {
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
+        if (shallow && 2 * (uint64_t) m.tokens >= (uint64_t) entries_[m.index].live.ids.size()) return false;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
             if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
@@ -378,6 +508,59 @@ public:
     size_t borrowed() const { return borrowed_; }
     void count_borrow() { ++borrowed_; }
 
+    // STRATA_PARK_BORROW on a layer split: there a borrow takes the entry (take(), so the outgoing park counts it as
+    // held and can neither evict nor supersede it), restores it whole, copies the checkpoints it needs and puts it
+    // back here, at the LRU place its identity `serial` names (the Match's; 0: never parked, the young end).  Nothing
+    // is allocated.  What would have happened to it had it stayed parked happens now: an entry parked after it that
+    // supersedes it (the same conversation went on elsewhere while it was out) drops it, and the slot count and
+    // budget hold as for put(), the oldest entry going first - which may be this one.  The retained K/V goes (the
+    // restore described this image, not the session).  True: parked again; false: superseded, evicted or too big
+    // (freed, or the eviction sink has it).
+    bool put_back(SavedConversation&& image, uint64_t serial) {
+        const size_t n = image.bytes();
+        reuse_ = {};
+        if (!enabled() || n > budget_) return false;
+        if (serial == 0 || serial >= next_serial_) serial = next_serial_++;
+        {
+            // drop_superseded's own rules, run by each later entry against this image alone
+            std::deque<SavedConversation> rest = std::exchange(entries_, {});
+            std::deque<uint64_t> rest_serials = std::exchange(serials_, {});
+            const size_t rest_bytes = std::exchange(bytes_, n);
+            const uint64_t rest_guard = std::exchange(guarded_, 0);
+            entries_.push_back(std::move(image));
+            serials_.push_back(serial);
+            bool superseded = false;
+            for (size_t i = 0; i < rest.size() && !superseded; ++i)
+                superseded = rest_serials[i] > serial &&
+                             drop_superseded(rest[i].live.ids, rest[i].live.imgs, rest[i].checkpoints, rest[i].cvec) > 0;
+            if (!superseded) image = std::move(entries_.front());
+            entries_ = std::move(rest);
+            serials_ = std::move(rest_serials);
+            bytes_ = rest_bytes;
+            guarded_ = rest_guard;
+            if (superseded) return false;
+        }
+        size_t at = 0;
+        while (at < serials_.size() && serials_[at] < serial) ++at;
+        entries_.insert(entries_.begin() + (std::ptrdiff_t) at, std::move(image));
+        serials_.insert(serials_.begin() + (std::ptrdiff_t) at, serial);
+        bytes_ += n;
+        while (entries_.size() > slots_ || bytes_ > budget_) {
+            if (!evict_oldest(true)) {
+                // only pinned ones are left beside it: it goes (before it came back, everything else fit)
+                if (const size_t i = index_of(serial); i != SIZE_MAX) {
+                    bytes_ -= entries_[i].bytes();
+                    erase(i);
+                }
+                return false;
+            }
+            if (index_of(serial) == SIZE_MAX) return false;
+        }
+        ++put_back_;
+        return true;
+    }
+    size_t put_backs() const { return put_back_; }   // the images put_back() parked again
+
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
@@ -395,28 +578,60 @@ public:
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
             // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
-            if (!evict_oldest()) return false;
+            if (!evict_oldest(true)) return false;
         }
         return true;
     }
 
     // The parked conversation that has gone unused the longest.  This is make_room()'s loop body, so
     // the parking path can also free RAM one entry at a time on demand (see the physical-RAM admission
-    // gate in generate.cpp).  A ConversationBuffer is a list of 16 MiB segments and each segment is its
-    // own allocation, far above glibc's mmap threshold, so dropping an entry returns the whole footprint
-    // to the kernel at once - the next admission check reads it back from /proc/meminfo.
+    // gate in generate.cpp).  A ConversationBuffer is a list of segments of up to 16 MiB, each its own
+    // allocation, and a checkpoint's running state is a few vectors of up to ~30 MB.  Freeing them does NOT
+    // by itself give the memory back to the kernel (#3115, conversation_alloc.hpp): glibc serves any request
+    // from a free arena chunk before it looks at its mmap threshold, so once the arenas hold freed snapshots
+    // the 16 MiB segments are carved from them too (with the default dynamic threshold they are anyway, after
+    // the first free), and a thread arena keeps the freed chunks resident.  The RSS - and the MemAvailable /
+    // cgroup reading the physical-RAM gate takes next - then stays where it was.  With STRATA_CONV_MMAP=1
+    // every such allocation of at least 64 KiB is its own mapping, munmap'ed here, and the memory is back with
+    // the kernel when this returns; the small rest (under 64 KiB a buffer) stays with malloc.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
-    bool evict_oldest() {
+    // `spill` (make_room's evictions: the cache made room for another image): an eviction sink may keep the image
+    // (STRATA_CONV_TIER_DIR, conversation_tier.hpp).  The physical-RAM gate and a save's reclaim evict to get the memory
+    // back, so their victims are freed here at once - the sink only hears of them.
+    bool evict_oldest(bool spill = false) {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
             bytes_ -= entries_[i].bytes();
-            erase(i);
             ++evictions_;
-            return true;
+            if (!evict_sink_) {
+                erase(i);
+                return true;
+            }
+            SavedConversation image = std::move(entries_[i]);
+            erase(i);
+            evict_sink_(std::move(image), spill);
+            return true;   // (whatever the sink left of `image` is freed here)
         }
         return false;
     }
+    // STRATA_GATE_EVICT (conversation_memory.hpp, gate_evict_to_fit): what the physical-RAM gates could get back.
+    // The accounted bytes of every entry evict_oldest() may take (all but the pinned ones and the guarded donor), and
+    // of the one it takes next (nullopt: none can go).
+    size_t evictable_bytes() const {
+        size_t n = 0;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+        return n;
+    }
+    std::optional<size_t> oldest_evictable_bytes() const {
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
+        return std::nullopt;
+    }
+    /// Where evicted images go (none: freed).  Never drop_superseded's or clear()'s: those are not wanted any more.
+    using EvictSink = std::function<void(SavedConversation&&, bool spill)>;
+    void set_evict_sink(EvictSink sink) { evict_sink_ = std::move(sink); }
 
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
     // may carry the poison.  Returns how many were parked.
@@ -439,8 +654,20 @@ public:
     // oldest-first eviction then pushed the parent conversation out after `slots` turns.  An entry without
     // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
     // shares the system prompt's root with it), is kept.  Returns how many were dropped.
+    //
+    // set_supersede_prefix(true) (STRATA_SUPERSEDE_PREFIX, implied by STRATA_SLOT_PARK) decides by tokens instead.
+    // With STRATA_SLOT_CKPT_MOVE a turn checkpoint moves into its batch slot, so a parked chain often holds only the
+    // system prompt's root, and the rule above then drops every other conversation that shares that root; a batch
+    // slot's image (STRATA_SLOT_PARK) holds only its turn checkpoint, so the chain rule never finds its predecessor.
+    // By prefix, an entry that holds no pinned prefix is superseded when its live tokens start the outgoing ones
+    // (this conversation, earlier), or when its deepest checkpoint starts them and is longer than the outgoing chain's
+    // shallowest checkpoint (deeper than any root the two may share).  A root alone never drops an entry.  The
+    // guarded donor stays either way.
+    void set_supersede_prefix(bool on) { supersede_prefix_ = on; }
+    bool supersede_prefix() const { return supersede_prefix_; }
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        if (supersede_prefix_) return drop_superseded_by_prefix(ids, images, checkpoints, cvec);
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -470,9 +697,23 @@ public:
     // next conversations borrow (borrows()).  Parking the slot (#2526) would drop that copy as superseded (#342: the slot's chain holds its
     // deepest checkpoint) and the root with it: every sibling then reads the shared prefix again (#4420, 0.2.6 -> 0.2.7: 323 ms -> 4130 ms
     // for a 5 K-token prefix).  True when drop_superseded(ids, images, checkpoints, cvec) would drop an entry that has a checkpoint the
-    // given chain does not hold.  Nothing is changed.
+    // given chain does not hold.  Nothing is changed.  With set_supersede_prefix: the entries the prefix rule would
+    // drop, and a checkpoint marked slot_turn does not count (a slot image's turn checkpoint, which the next image of
+    // that conversation leaves behind on purpose: STRATA_SLOT_PARK).
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        if (supersede_prefix_) {
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (!superseded_by_prefix(i, ids, images, checkpoints, cvec)) continue;
+                for (const auto& c : entries_[i].checkpoints) {
+                    if (c.slot_turn) continue;
+                    bool held = c.ids == ids && c.imgs == images;
+                    for (const auto& k : checkpoints) held = held || (k.ids == c.ids && k.imgs == c.imgs);
+                    if (!held) return true;
+                }
+            }
+            return false;
+        }
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -493,6 +734,21 @@ public:
         return false;
     }
     size_t superseded() const { return superseded_; }
+    size_t drop_superseded_by_prefix(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                                     const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        size_t dropped = 0;
+        for (size_t i = 0; i < entries_.size();) {
+            if (superseded_by_prefix(i, ids, images, checkpoints, cvec)) {
+                bytes_ -= entries_[i].bytes();
+                erase(i);
+                ++dropped;
+                continue;
+            }
+            ++i;
+        }
+        superseded_ += dropped;
+        return dropped;
+    }
     /// --conversation-cache-park-gain N: the longest parked entry this conversation's outgoing state supersedes, in
     /// tokens, 0 when it has none.  It is the entry drop_superseded() would remove, so the caller can tell whether a
     /// park now would only rewrite what a turn from now drops: the prefix such an entry holds is this conversation's
@@ -526,16 +782,42 @@ public:
     }
 
 private:
+    // set_supersede_prefix's rule for entry i (drop_superseded_by_prefix, supersedes_richer)
+    bool superseded_by_prefix(size_t i, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                              const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        // c's tokens, and the pictures among them, start the outgoing conversation
+        auto starts = [&](const ConversationCheckpoint& c) {
+            const size_t n = c.ids.size();
+            if (n == 0 || n > ids.size() || !std::equal(c.ids.begin(), c.ids.end(), ids.begin())) return false;
+            size_t j = 0;
+            for (const auto& image : images) {
+                if (image.start >= (int64_t) n) continue;
+                if (j == c.imgs.size() || !(c.imgs[j++] == image)) return false;
+            }
+            return j == c.imgs.size();
+        };
+        size_t root = 0;   // the outgoing chain's shallowest checkpoint (0: none - then only the live rule applies)
+        for (const auto& k : checkpoints)
+            if (!k.ids.empty() && (root == 0 || k.ids.size() < root)) root = k.ids.size();
+        const auto& e = entries_[i];
+        const ConversationCheckpoint* deepest = nullptr;
+        for (const auto& c : e.checkpoints)
+            if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+        const bool earlier = starts(e.live) || (deepest && root > 0 && deepest->ids.size() > root && starts(*deepest));
+        return e.cvec == cvec && !e.pinned() && earlier && !(guarded_ != 0 && serials_[i] == guarded_);
+    }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
-    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
+    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0, put_back_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;
     bool guard_blocked_ = false;
+    bool supersede_prefix_ = false;   // drop_superseded by tokens (set_supersede_prefix)
+    EvictSink evict_sink_;            // set_evict_sink
     ConversationKvReuse reuse_;
 };
 

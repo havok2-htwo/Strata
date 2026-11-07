@@ -5,9 +5,51 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 
+#include <atomic>
+#include <cstddef>
+#include <cstdlib>
 #include <string>
 
 namespace strata::core {
+
+/// How a capture (conversation_kv_save, conversation_checkpoint_save, conversation_snapshot_save) copies the state
+/// into host memory.  The default is the plain capture: the overloads without it, exactly.  A capture on a thread of
+/// its own while the device runs other work (STRATA_PARK_CAPTURE) sets any of these; it then copies on its calling
+/// thread alone, never through the process-wide stages of STRATA_CKPT_ASYNC, STRATA_CKPT_GATHER or STRATA_PARK_ASYNC
+/// (the same bytes; the checkpoints' VRAM copy tags are 0):
+struct ConversationCapture {
+    /// false: the caller has already ordered every write of the captured state before the capture (its own device
+    /// synchronization), so the capture waits for its own copies only - no device-wide wait while other streams run
+    bool device_sync = true;
+    /// two pinned host buffers of `staging_bytes` each (cudaHostAlloc): every copy runs through them in blocks, one
+    /// block's transfer beside the host copy of the one before it into its target; null: straight into the target
+    void* staging[2] = {nullptr, nullptr};
+    size_t staging_bytes = 0;
+    /// set by another thread: the capture stops after the block in flight and fails with "cancelled" (not a
+    /// transfer error; the state was only read)
+    const std::atomic<bool>* cancel = nullptr;
+    /// true: none of the above, but still the calling thread's copies only (captures of several stages at once)
+    bool own_copies = false;
+    bool plain() const { return device_sync && staging[0] == nullptr && cancel == nullptr && !own_copies; }
+};
+/// The error text of a capture stopped by ConversationCapture::cancel.
+inline const char* conversation_capture_cancelled() { return "conversation snapshot: cancelled"; }
+/// Creates this thread's private copy stream and staging events on the current device, so a later capture on this
+/// thread creates nothing while other threads capture graphs.  false: `error` says why.
+bool conversation_capture_prepare(std::string& error);
+/// STRATA_PARK_CAPTURE=1 or STRATA_PARK_CAPTURE_THREADS=1 (read once): the serve loop captures parks on threads of its
+/// own (generate.cpp).  STRATA_PARK_ASYNC's park (below), a different mechanism under its own name, then stays off
+/// whatever that variable says: its process-wide stage is the serve thread's only.  The engine prints which one runs.
+inline bool conversation_park_capture_env() {
+    static const bool on = [] {
+        for (const char* name : {"STRATA_PARK_CAPTURE", "STRATA_PARK_CAPTURE_THREADS"}) {
+            const char* v = std::getenv(name);
+            if (v && v[0] != '0') return true;
+        }
+        return false;
+    }();
+    return on;
+}
 
 // Caller synchronizes the device before saving, and after restoring all layers.
 // include_index is false for the draft layer (its attention has no indexer).
@@ -18,6 +60,9 @@ size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int6
 bool conversation_kv_save(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error,
                           int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr);
+bool conversation_kv_save(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                          int64_t upto, bool include_index, std::string& error,
+                          int64_t unchanged_tokens, size_t* reused_bytes, const ConversationCapture& how);
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                    int64_t upto, bool include_index, size_t& bytes, std::string& error);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
@@ -55,6 +100,11 @@ bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, i
 bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& session, const ModelGeometry& g,
                                       const QsaState& draft, uint64_t max_tokens, uint64_t max_checkpoints,
                                       std::string& error);
+// The same for a session without the draft layer's K/V (draft == nullptr): a layer split's earlier stages, and an image
+// that holds none (a batch slot's).
+bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& session, const ModelGeometry& g,
+                                      const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
+                                      std::string& error);
 
 struct ConversationStateSizes {
     size_t gdn = 0, ple = 0, tail = 0, dead = 0, block_pos = 0;
@@ -70,6 +120,8 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& checkpoint, 
                                       const ModelGeometry& g, std::string& error);
 bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const SessionState& session,
                                   const ModelGeometry& g, std::string& error);
+bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const SessionState& session,
+                                  const ModelGeometry& g, std::string& error, const ConversationCapture& how);
 /// STRATA_CKPT_ASYNC=1 (CUDA, opt-in): conversation_checkpoint_save copies the GDN state into a device staging buffer
 /// and moves it into the checkpoint's host vector on a background thread (the PCIe copy overlaps what follows: the
 /// rest of the prompt, the reply).  This waits for that copy; every reader of a checkpoint's bytes calls it first
@@ -80,7 +132,7 @@ void conversation_checkpoint_join(const void* only = nullptr);
 /// STRATA_PARK_ASYNC: waits until the last parked image's K/V has landed in its host buffers (no-op otherwise); the
 /// readers of a parked image's K/V call it first, and the image itself before it frees them (SavedConversation::pending).
 void conversation_park_join();
-/// STRATA_PARK_ASYNC=1 (CUDA, opt-in): between begin and launch, conversation_kv_save copies the device K/V device to
+/// STRATA_PARK_ASYNC=1 (CUDA, opt-in; off while conversation_park_capture_env() is set): between begin and launch, conversation_kv_save copies the device K/V device to
 /// device into a VRAM stage (only while 1.5 GB of VRAM stays free beside it; else as before) and records where it
 /// goes; launch moves the stage into the host buffers on a background thread (4 MiB pieces through two pinned
 /// buffers), so the next prompt starts at once.  conversation_park_join (above) waits for it.
@@ -176,6 +228,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
                                 std::vector<ConversationCheckpoint>* storage = nullptr,
                                 std::vector<ConversationCheckpoint>* moved = nullptr);
+// The same capture copied as `how` says (the plain one: the overload above with no storage and nothing moved).  The
+// image is the same bytes.
+bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
+                                const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                ConversationKvReuse reuse, size_t* reused_bytes, const ConversationCapture& how);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
