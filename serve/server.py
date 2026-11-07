@@ -1169,6 +1169,16 @@ class StrataEngine:
             tl = self.__dict__.setdefault("_tl", threading.local())
             tl.last = value
 
+    def _note_where(self, path, slot=None):
+        """STRATA_PREFIX_DIAG: where this thread's request runs now ("solo", "slot" with its slot, "alone" for an image
+        on an engine without per-slot M-RoPE tables; None: not yet).  The last one noted is where it ended."""
+        self.__dict__.setdefault("_tl", threading.local()).where = (path, slot)
+
+    def diag_where(self):
+        """(path, slot) of this thread's last request (see _note_where); None when nothing was noted."""
+        tl = self.__dict__.get("_tl")
+        return getattr(tl, "where", None) if tl is not None else None
+
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None):
@@ -2286,6 +2296,7 @@ class StrataEngine:
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        self._note_where(None)
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
@@ -2344,6 +2355,7 @@ class StrataEngine:
                     if started is not None:
                         started()
                     phase = "solo"
+                    self._note_where("solo")
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
                     def others():
@@ -2486,6 +2498,7 @@ class StrataEngine:
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
+                    self._note_where("slot", slot)
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
                     asked = False
@@ -2799,6 +2812,7 @@ class StrataEngine:
         if getattr(self, "batch", 0) and not self.multi:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
+        self._note_where("solo")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         # DeepSeek --parallel: the engine holds several conversations; this request is one of them (GEN ... rid=<id>), its
@@ -4890,6 +4904,9 @@ class Service:
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
+        # STRATA_PREFIX_DIAG=1 (opt-in): a line on each long prompt read saying where it parted from recent prompts
+        from serve.prefix_diag import PrefixDiag
+        self.prefix_diag = PrefixDiag.from_env(tokenizer)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
@@ -6445,6 +6462,7 @@ class Service:
         # so the generated reasoning must not become this request's cached input (#615).
         segments = []
         timed_out = False
+        diag_job = None                                 # STRATA_PREFIX_DIAG: this request's figures, compared after the lock
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
         first_engine_token_s = None  # this request, from entering the engine queue; includes queue/prefill
@@ -6797,6 +6815,11 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
+                            if getattr(self, "prefix_diag", None) is not None and segments and not admission_rejected:
+                                where = getattr(self.engine, "diag_where", None)
+                                diag_job = dict(reused=last.get("reused"), prompt_read=last.get("prompt_read"),
+                                                where=where() if callable(where) else ("solo", None),
+                                                finish=finish, images=bool(emb))
                             self.history.append({
                                 "id": request_id,
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
@@ -6863,6 +6886,13 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                    if diag_job is not None:            # STRATA_PREFIX_DIAG (opt-in): never fails the request
+                        try:
+                            note = self.prefix_diag.observe(ids, raw_ids, **diag_job)
+                            if note:
+                                print(note, flush=True)
+                        except Exception as e:          # noqa: BLE001
+                            print(f"[strata] prefix-diag: skipped ({type(e).__name__}: {e})", flush=True)
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
