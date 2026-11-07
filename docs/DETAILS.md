@@ -727,9 +727,12 @@ hold back work that is not urgent. `POST /v1/load` and `POST /load` still load t
 - `load_pct` is the larger of two shares: the token rate of the last 3 s against the 100 % mark, and the slots in use
   against all slots. `level`: `idle` below 25 %, `low` below 50 %, `busy` below 80 %, `saturated` from there.
 - `slots.waiting` counts every request that waits for room once: for the control lines (one prompt read at a time), for
-  a slot, or before it is registered. A request that is already in counts as running, not waiting: a read that gave
+  a slot, behind an image request, or before it is registered. A request that is already in counts as running, not waiting: a read that gave
   way, one back from its slot to the solo path, and a `STRATA_COALESCE_PREFILL` follower whose prompt is read into its
   slot. `would_wait`: a new request would wait now.
+- `image_alone`: an image request has the engine alone or waits for the slots to empty (see Pictures and parallel
+  requests); nothing new is admitted meanwhile, so the slots count as all taken and the requests standing back behind
+  it as waiting.
 - The 100 % mark (`tok_s.peak`) is the highest token rate **held for 10 s while at least half the slots decoded** (one
   request's speed is not the server's capacity, and a one-second figure can be a burst). It is kept between runs in
   the file `STRATA_LOAD_PEAK_FILE` names, or in `<config>.load-peak.json` when that file exists (create an empty one
@@ -1061,6 +1064,16 @@ ones are converted to PNG first). Chat apps with image upload work the same way.
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers
 match llama.cpp's multimodal implementation token for token on our test images.
+
+### Pictures and parallel requests (`"parallel"`, `--batch`)
+
+With several batch slots the engine keeps one M-RoPE position table per GPU, which every slot reads, so an image request
+next to other slots would mix its picture's positions into their rows. The server therefore runs an image request
+**alone**: from its arrival no new request is admitted, the slots that decode finish, then it runs on the solo path, and
+image requests queue one after another. `STRATA_IMAGE_WAIT_S` (default 120 s, 0 = no limit) is how long it waits for the
+slots; after that it gets a 503 the client can retry, and the requests held behind it go on. An engine that says
+`INFO ... mrope_slots=1` keeps one table region per slot; the server then admits image requests into slots like text
+ones. A vision encoder that died or cannot start fails only requests with images; text requests go on without it.
 
 ---
 

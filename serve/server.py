@@ -402,6 +402,10 @@ COALESCE_WAIT_MS = max(0, int(os.environ.get("STRATA_COALESCE_WAIT_MS") or 0))  
 # longer pass only cost (measured 4 x 1 replicas at 8 requests: 168 against 196 tok/s with an unconditional wait).
 COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
 COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
+# --batch with images, on an engine without per-slot M-RoPE tables (no INFO mrope_slots=1): how long an image request
+# waits for the slots before it to finish (it runs alone, and new requests wait behind it) before it gives up with a 503
+# the client can retry.  STRATA_IMAGE_WAIT_S (0 = no limit).
+IMAGE_WAIT_S = _timeout_env("STRATA_IMAGE_WAIT_S", 120.0) or 0.0
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 STALL_IO_EPS_B = 1 << 20    # bytes read or written in that window
 
@@ -553,6 +557,11 @@ def unload_wait(value, default: float) -> float:
         return min(3600.0, max(0.0, float(v)))
     except ValueError:
         return default
+
+
+class ImageWaitTimeout(GpuBusy):
+    """--batch: an image request waited longer than STRATA_IMAGE_WAIT_S for the engine alone (the slots before it were
+    still decoding): a 503 the client can retry, and the text requests held behind it go on."""
 
 
 ENGINE_REQUEST = re.compile(
@@ -1140,6 +1149,7 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    standing = 0                         # new requests standing back while an image request has the engine (/v1/load)
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
     _yielded = _RequestOwned()
@@ -1415,6 +1425,7 @@ class StrataEngine:
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+            self.image_line: list[object] = []          # image requests waiting for (or having) the engine alone
         if "rid_lock" not in self.__dict__:
             self.rid_lock = threading.Lock()
             self.rid_n = 0                              # --parallel requests' ids (rid=): never reused, a restart goes on from here
@@ -1572,6 +1583,7 @@ class StrataEngine:
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
         (PR #637)."""
         info = dict(self.info)
+        info.pop("mrope_slots", None)            # the new engine says it again, or not (its slot tables may not fit)
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
@@ -2110,15 +2122,31 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
+                      quiet: bool = False, unadmitted: bool = False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
+        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these) - while an image request
+        waits for the engine alone, or has it (image_line), it stands back and is not counted as waiting meanwhile (a
+        read that gave way to it would otherwise wait for it, holding the slot the image request waits for).
+        `quiet`: the image request itself, never counted as waiting (a solo request is not moved into a slot for it,
+        and no read gives way to it).  `unadmitted`: not admitted yet, back from waiting for a free slot (it holds none):
+        it stands back like a new one, and STRATA_ADMIT_SHORT_FIRST does not order it.  A STRATA_COALESCE_PREFILL
+        follower given a slot (its prompt read into it) is in already: it never stands back (the image request waits
+        for that slot)."""
+        def stands_back():                              # (the caller holds slot_cv)
+            return (new or unadmitted) and bool(self.image_line) and getattr(cancel, "_strata_preslot", None) is None
         entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        counted = stood = False                         # stood: standing back for an image request (/v1/load counts it)
         with self.slot_cv:
-            self.waiting += 1
-            self.wait_lens.append(entry)
-            self.arrivals.append(entry[1])
+            if not quiet and not stands_back():
+                self.waiting += 1
+                self.wait_lens.append(entry)
+                self.arrivals.append(entry[1])
+                counted = True
+            elif not quiet:
+                self.standing += 1
+                stood = True
         beat = time.monotonic()
         try:
             while True:
@@ -2130,13 +2158,31 @@ class StrataEngine:
                     # ends now (a clean 503) instead of waiting for control lines nothing will answer on.  While a
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
+                if new or unadmitted:
+                    with self.slot_cv:
+                        if counted and stands_back():       # an image request came: stand back until it is done
+                            self.waiting = max(0, self.waiting - 1)
+                            if entry in self.wait_lens:
+                                self.wait_lens.remove(entry)
+                            counted = False
+                            self.standing += 1
+                            stood = True
+                            self.slot_cv.notify_all()
+                        elif not self.image_line and not counted:
+                            self.waiting += 1
+                            self.wait_lens.append(entry)
+                            counted = True
+                            if stood:
+                                self.standing = max(0, self.standing - 1)
+                                stood = False
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                    if turn and new and ADMIT_SHORT_FIRST > 0:
+                    turn = (counted or quiet) and (after_epoch is None or self.ctl_epoch > after_epoch or
+                                                   self.waiting <= 1)
+                    if turn and counted and new and ADMIT_SHORT_FIRST > 0:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if new and ADMIT_SHORT_FIRST > 0:
+                    if counted and new and ADMIT_SHORT_FIRST > 0:
                         with self.slot_cv:              # a shorter one came while this one waited in acquire()
                             first = self._admit_next() is entry
                         if not first:
@@ -2144,20 +2190,24 @@ class StrataEngine:
                             with self.slot_cv:
                                 self.slot_cv.notify_all()
                             continue
-                    if self.alive():
+                    with self.slot_cv:
+                        back = stands_back()
+                    if self.alive() and not back:
                         if deadline is not None and time.monotonic() >= deadline:
                             self.ctl.release()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                         break
                     self.ctl.release()                  # it died (or is being restarted) while this one was getting
-                    turn = False                        # the lines: not the engine this request was meant for
+                    turn = False                        # the lines: not the engine this request was meant for (or
+                                                        # an image request came meanwhile: it goes first)
                 if not turn:
                     with self.slot_cv:
                         # #4738 (PR #4738's approach): the turn was read, and the lock given up, before this wait: a
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
-                        eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                        if eligible and new and ADMIT_SHORT_FIRST > 0:
+                        eligible = (counted or quiet) and (after_epoch is None or self.ctl_epoch > after_epoch or
+                                                           self.waiting <= 1)
+                        if eligible and counted and new and ADMIT_SHORT_FIRST > 0:
                             eligible = self._admit_next() is entry
                         if not eligible or not self.alive():
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
@@ -2169,9 +2219,12 @@ class StrataEngine:
         finally:
             with self.slot_cv:
                 previous_waiting = self.waiting
-                self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                if counted:
+                    self.waiting = max(0, self.waiting - 1)
+                    if entry in self.wait_lens:
+                        self.wait_lens.remove(entry)
+                if stood:
+                    self.standing = max(0, self.standing - 1)
                 if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
@@ -2249,13 +2302,15 @@ class StrataEngine:
 
     def load_counts(self) -> dict:
         """GET /v1/load: the admission state in one read - slots taken (a reserved, coalesced or ending one included),
-        new requests waiting for the control lines, requests waiting for a slot, and the waiting entries that are
+        new requests waiting for the control lines, requests waiting for a slot, standing back for an image request,
+        the image requests in line (the first one has, or waits for, the engine alone), and the waiting entries that are
         already in (`resuming`: a read that gave way, a request back from a slot to the solo path (SOLO_AGAIN), one
         that found its slot and goes on; `coalesced`: a STRATA_COALESCE_PREFILL follower whose prompt a request
         before it read into its slot) - those run, they are not in line for room."""
         cv = self.__dict__.get("slot_cv")
         if cv is None:                                  # never started
-            return {"slots_busy": 0, "waiting": 0, "admitting": 0, "resuming": 0, "coalesced": 0}
+            return {"slots_busy": 0, "waiting": 0, "admitting": 0, "resuming": 0, "coalesced": 0, "standing": 0,
+                    "image_line": 0}
         with cv:
             coalesced = resuming = 0
             for e in self.wait_lens:                    # [plen, arrival, new, prompt, request] (see _take_control)
@@ -2265,7 +2320,8 @@ class StrataEngine:
                     resuming += 1
             return {"slots_busy": sum(1 for b in self.slot_busy if b),
                     "waiting": max(0, int(self.waiting) - coalesced - resuming),
-                    "admitting": int(self.admitting), "resuming": resuming, "coalesced": coalesced}
+                    "admitting": int(self.admitting), "resuming": resuming, "coalesced": coalesced,
+                    "standing": int(self.standing), "image_line": len(self.image_line)}
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
@@ -2275,7 +2331,8 @@ class StrataEngine:
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
         slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
+                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0" or
+                self.image_line):                       # an image request waits for the slots to finish
             return False
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
@@ -2284,6 +2341,146 @@ class StrataEngine:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
+
+    def _take_engine_alone(self, cancel, me, plen: int):
+        """The image request `me` (in image_line): waits for its turn among the image requests and for every slot to
+        be free, then takes the control lines, yielding None heartbeats.  True: it holds them and no slot is busy;
+        False: cancelled.  It waits for the slots without the control lines: a read that gave way (BYIELD) holds a
+        slot and needs them to go on (waiting with them is the deadlock of ENGINE_REVIEW finding 1)."""
+        beat = since = time.monotonic()
+        said = False
+        while True:
+            deadline = getattr(cancel, "_strata_queue_deadline", None)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+            if not self.alive() and not getattr(self, "starting", False):
+                raise EngineDied("the engine stopped while this request waited; it was not sent")
+            if IMAGE_WAIT_S > 0 and time.monotonic() - since >= IMAGE_WAIT_S:
+                raise ImageWaitTimeout(f"an image request runs alone and the other requests did not finish within "
+                                       f"{IMAGE_WAIT_S:.0f} s (STRATA_IMAGE_WAIT_S); try again")
+            with self.slot_cv:
+                first = bool(self.image_line) and self.image_line[0] is me
+                if first and any(self.slot_busy):
+                    self._reap_orphan_slots()           # (#1603: a busy flag nobody owns would hold it for good)
+                ready = first and not any(self.slot_busy)
+                if first and not ready and not said:
+                    said = True
+                    print(f"[strata] parallel: an image request waits for {sum(map(bool, self.slot_busy))} busy "
+                          "slot(s) to finish (it runs alone); new requests wait behind it", flush=True)
+                if not ready:
+                    self.slot_cv.wait(timeout=0.5)
+            if ready:
+                ok = yield from self._take_control(cancel, plen, quiet=True)
+                if not ok:
+                    return False
+                with self.slot_cv:
+                    if not any(self.slot_busy):
+                        return True
+                self.ctl.release()                      # a request that had the lines took a slot meanwhile
+                continue
+            if cancel.is_set():
+                return False
+            if time.monotonic() - beat >= 10.0:         # a heartbeat every 10 s, as _take_control
+                beat = time.monotonic()
+                yield None
+
+    def image_alone(self) -> bool:
+        """--batch: whether an image request needs the engine alone (_generate_alone).  An engine that keeps one M-RoPE
+        position table per slot (INFO mrope_slots=1) decodes image and text slots side by side, so its image requests
+        go through the batch like any other (GENI alone, BGENI into a slot).  One without it (an older engine, the slot
+        tables did not fit, another backend) mixes an image's positions into the other slots' rows: the request then
+        waits for the engine alone."""
+        return not (self.info or {}).get("mrope_slots")
+
+    def _generate_alone(self, ids, max_new, sampling, cancel, embeddings):
+        """--batch, a request with an image, on an engine without per-slot M-RoPE tables (image_alone): its table (the
+        image's positions) is one per GPU and is rebuilt at every admission, while each batch row reads it at its own
+        slot's position - an image decoding next to other slots gave them its positions, and itself theirs (silently
+        wrong text).  So an image request has the engine alone for its whole run: it queues behind the image requests
+        before it (image_line); from its arrival no new request is admitted, the ones in slots decode to their end, then
+        it takes the control lines with every slot free and keeps them to its DONE (GENI on the solo path; never moved
+        into a slot, since nothing it waits for STOPs it, and no read gives way to it)."""
+        self.progress, self.progress_ms, self.reused = None, 0, 0
+        keys = self.sampling_keys(sampling or {})
+        want_lp = top_logprobs(sampling or {}) is not None
+        if want_lp:
+            cancel._strata_lp_lines = LPLines(cancel)
+        out: list[int] = []
+        pending: list[int] = []
+        me = object()
+        with self.slot_cv:
+            self.image_line.append(me)
+            self.slot_cv.notify_all()
+        holding, born, phase, lines_q = False, self.gen, "none", None
+        try:
+            for attempt in range(3):
+                ok = yield from self._take_engine_alone(cancel, me, len(ids))
+                if not ok:
+                    return
+                holding, born, lines_q = True, self.gen, self.lines   # (#4451: the engine it has the lines of)
+                btrace("ctl acquired (alone, an image)")
+                deadline = getattr(cancel, "_strata_queue_deadline", None)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                self._last_done = None                  # (#879: this request's DONE decides below)
+                self._send(f"GENI {int(max_new)}{keys} {embeddings} {','.join(str(int(t)) for t in ids)}")
+                if deadline is not None:
+                    cancel._strata_queue_deadline = None
+                started = getattr(cancel, "_strata_queue_started", None)
+                if started is not None:
+                    started()
+                phase = "solo"
+                self._note_where("alone")
+                self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
+                self._ctl_erred = False
+                try:
+                    for x in self._control(cancel, pending.append, want_lp=want_lp, lines_q=lines_q):
+                        while pending:
+                            t = pending.pop(0)
+                            out.append(t)
+                            yield t
+                        if x is None:                   # a heartbeat (False: a token, flushed above)
+                            yield None
+                except ValueError as e:
+                    # the engine still had a slot decoding (its busy flag was freed here first: a BDONE wait that
+                    # timed out, a reaped orphan) and refused the picture: it changed nothing, so wait for the slots
+                    # again instead of failing the request
+                    if not (self._ctl_erred and str(e).startswith("vision:") and not out and attempt < 2):
+                        raise
+                    print(f"[strata] parallel: the engine refused the image request ({e}); waiting for its slots",
+                          flush=True)
+                    phase, holding = "none", False
+                    self.ctl.release()
+                    continue
+                break
+            phase = "none"                              # its DONE is read
+            while pending:
+                t = pending.pop(0)
+                out.append(t)
+                yield t
+            if self._done_finish() == "nonfinite":        # #879
+                raise EngineNonFinite("the engine's logits became non-finite (#879)")
+        finally:
+            # a consumer that left early (or an error): keep the engine and this server in step, as generate_batched
+            undrained = None
+            try:
+                if phase == "solo" and (self.gen != born or not self.alive() or self._ctl_erred):
+                    phase = "none"                      # #1012 / #1059: nothing to stop or drain
+                if phase == "solo":
+                    self._send("STOP")
+                    if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
+                        undrained = "DONE"
+            except EngineDied:
+                pass
+            if undrained is not None:                   # #4451: the lines stay with this exchange until its DONE
+                self._quarantine_control(undrained, born, lines_q, None, holding)
+                holding = False
+            if holding:
+                self.ctl.release()
+            with self.slot_cv:                          # the next image request, or the requests that stood back
+                if me in self.image_line:
+                    self.image_line.remove(me)
+                self.slot_cv.notify_all()
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -2297,6 +2494,9 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self._note_where(None)
+        if embeddings and self.image_alone():           # an image: alone in the engine (see _generate_alone)
+            yield from self._generate_alone(ids, max_new, sampling, cancel, embeddings)
+            return
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
@@ -2454,8 +2654,8 @@ class StrataEngine:
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
                                 return
-                            if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                            if not holding:             # (one with nothing generated yet is not admitted yet)
+                                ok = yield from self._take_control(cancel, len(prompt), unadmitted=not out)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -5324,6 +5524,16 @@ class Service:
                     print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
+    def _vision_start(self):
+        """Start a dead (or unloaded) image encoder again for a request with images; requests without images leave it
+        (see ensure_loaded).  The caller holds self.fifo."""
+        if self._vision_down():
+            print("[strata] starting the vision encoder ...", flush=True)
+            try:
+                self.vision.restart()
+            except Exception as e:
+                raise EngineDied(f"the vision encoder failed to start: {e}") from e
+
     def free_vram_mib(self) -> int | None:
         """Free VRAM on the engine's (first) GPU, from the backend's reader - NVML, the amdgpu sysfs files (#301) or
         IOKit on macOS (Metal backend); None when it can't be read (then nothing is refused)."""
@@ -5367,10 +5577,12 @@ class Service:
                              "card's temperature and power, and the log; a request after "
                              f"{self.FATAL_GPU_WINDOW_S / 60:g} minutes tries again")
 
-    def ensure_loaded(self):
+    def ensure_loaded(self, vision: bool = True):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
-        the free-VRAM check.  The caller holds self.fifo."""
-        if self.loaded() and not self._vision_down():
+        the free-VRAM check.  The caller holds self.fifo.  `vision` False: for a request without images - a dead image
+        encoder does not fail it (it is started with the engine if it can be, else only that is said; an image request
+        starts it, or gets the error)."""
+        if self.loaded() and (not vision or not self._vision_down()):
             return
         hook_failed = None
         if self.before_load:
@@ -5429,8 +5641,12 @@ class Service:
             try:
                 self.vision.restart()
             except Exception as e:
-                raise EngineDied(f"the vision encoder failed to start: {e}") from e
-            vision_started = True
+                if vision:
+                    raise EngineDied(f"the vision encoder failed to start: {e}") from e
+                print(f"[strata] the vision encoder failed to start ({e}); requests without images go on, the next "
+                      "one with an image tries it again", flush=True)
+            else:
+                vision_started = True
         if self.loaded():
             return
         if getattr(self.engine, "unloaded", False):
@@ -5502,11 +5718,13 @@ class Service:
         print(f"[strata] {e}. {note} The next request starts the engine again."
               f"{' Its log: ' + log if log else ''}", flush=True)
 
-    def load(self):
-        """POST /load and every generation request: start the engine now if it is unloaded (raises GpuBusy)."""
+    def load(self, vision: bool = True):
+        """POST /load and every generation request: start the engine now if it is unloaded (raises GpuBusy).
+        `vision` False (a generation request, before its images are known): a dead image encoder does not fail it -
+        prepare() starts it for a request with images (ensure_loaded)."""
         # a request is on its way: the idle thread must not unload between this and the request's own start
         self.last_request_at = time.time()
-        if self.loaded() and not self._vision_down():
+        if self.loaded() and (not vision or not self._vision_down()):
             return
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
@@ -5524,7 +5742,7 @@ class Service:
                         trace["queue_s"] += round(loading - waiting, 3)
                         trace["state"] = "loading"
                 try:
-                    self.ensure_loaded()
+                    self.ensure_loaded(vision=vision)
                 finally:
                     if trace is not None:
                         with self.status_lock:
@@ -6040,6 +6258,7 @@ class Service:
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                            self._vision_start()      # a dead encoder: an image starts it, text does not
                             self._vision_up()         # an elastic encoder is not running until a picture needs it
                             self.vision.encode(src)
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
@@ -6087,6 +6306,11 @@ class Service:
         images = images_of(messages)
         ds_pics = False                                  # DeepSeek pictures (the engine's own tower): the file is already written
         if images:
+            last_a = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+            where = [f"{i}:{m.get('role')}" for i, m in enumerate(messages) if isinstance(m.get("content"), list)
+                     and any(isinstance(x, dict) and x.get("type") == "image" for x in m["content"])]
+            print(f"[strata] image request: {len(images)} picture(s) in messages {', '.join(where)} of {len(messages)} "
+                  f"(last assistant turn: {last_a}), {len(ids)} tokens", flush=True)
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             if self.vision is None:
@@ -6119,6 +6343,7 @@ class Service:
             # same FIFO as the requests.
             with self._turn(cancel):
                 if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                    self._vision_start()         # a request without images does not start a dead encoder
                     self._vision_up()
                 try:
                     encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
@@ -6537,11 +6762,13 @@ class Service:
                     # #1603: a parallel request stays counted as queued until it is registered as running below -
                     # waiting here for the fifo (an image encode, a /v1/vram resize) left it neither - and one on a
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
+                    # A dead or unstartable image encoder fails only a request with images (as before): one
+                    # without images goes on without it
                     if not par:
-                        self.ensure_loaded()
-                    elif not (self.loaded() and not self._vision_down()):
+                        self.ensure_loaded(vision=bool(emb))
+                    elif not (self.loaded() and not (emb and self._vision_down())):
                         with self._inference_fifo(deadline, cancel):
-                            self.ensure_loaded()
+                            self.ensure_loaded(vision=bool(emb))
                     with self.status_lock:
                         if par:
                             self.status["queued"] -= 1
@@ -8838,7 +9065,7 @@ def make_handler(svc: Service):
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
-            svc.load()
+            svc.load(vision=False)    # (images: prepare() starts the encoder)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
             # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
@@ -9062,7 +9289,7 @@ def make_handler(svc: Service):
                 check_request_sampling(req)                   # the request is also the sampling dict (see below)
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
-            svc.load()
+            svc.load(vision=False)
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
@@ -9100,7 +9327,7 @@ def make_handler(svc: Service):
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
 
         def _anthropic(self, req):
-            svc.load()
+            svc.load(vision=False)
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)

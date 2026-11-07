@@ -41,6 +41,7 @@ def engine_without_process(n=2):
     e.waiting, e.admitting, e.wait_lens, e.ctl_epoch = 0, 0, [], 0
     e.arrivals = collections.deque(maxlen=64)
     e.ctl = threading.Lock()
+    e.image_line = []
     e.gen = 1
     e.up = True
     e.alive = lambda: e.up
@@ -125,11 +126,37 @@ class AdmissionStateTest(unittest.TestCase):
         threading.Thread(target=lambda: run(e._take_control(c, plen, **kw)), daemon=True).start()
         self.cancels.append(c)
 
+    def image(self, e, me, plen):
+        c = threading.Event()
+        threading.Thread(target=lambda: run(e._take_engine_alone(c, me, plen)), daemon=True).start()
+        self.cancels.append(c)
+
     def until(self, cond):
         end = time.time() + 5
         while time.time() < end and not cond():
             time.sleep(0.01)
         self.assertTrue(cond())
+
+    def test_an_image_request_alone_leaves_no_slot_and_the_ones_behind_it_wait(self):
+        e = engine_without_process(16)
+        s = on(e)
+        a, b = object(), object()
+        e.image_line += [a, b]
+        self.assertTrue(e.ctl.acquire(timeout=1))           # `a` runs alone on the solo path to its DONE
+        register(s, tok_s=103.0)
+        register(s)                                         # b, behind it
+        self.image(e, b, 499)
+        for _ in range(2):                                  # two text requests: they stand back
+            register(s)
+            self.take(e, 2000, new=True)
+        self.until(lambda: e.standing == 2)
+        v = s.load_view()
+        e.ctl.release()
+        self.assertEqual(e.waiting, 0)                      # (not counted as waiting by the engine)
+        self.assertTrue(v["image_alone"] and v["would_wait"])
+        self.assertEqual((v["slots"]["free"], v["slots"]["waiting"], v["slots"]["busy"]), (0, 3, 1))
+        self.assertEqual((v["load_pct"], v["level"]), (100, "saturated"))
+        self.assertIn("image", v["advice"])
 
     def test_a_request_waiting_for_the_control_lines_is_counted_once(self):
         e = engine_without_process(16)
@@ -188,6 +215,23 @@ class AdmissionStateTest(unittest.TestCase):
         self.assertIn("queueing", v["advice"])
 
 
+
+    def test_an_image_request_draining_the_slots_admits_nothing_new(self):
+        e = engine_without_process(16)
+        s = on(e)
+        me = object()
+        with e.slot_cv:
+            for b in range(4):
+                e.slot_busy[b] = True
+            e.image_line.append(me)
+        for _ in range(4):
+            register(s, tok_s=40.0)
+        register(s)
+        self.image(e, me, 220000)
+        v = s.load_view()
+        self.assertEqual((v["slots"]["busy"], v["slots"]["decoding"], v["slots"]["free"], v["slots"]["waiting"]),
+                         (4, 4, 0, 1))
+        self.assertEqual(v["level"], "saturated")
 
 class PeakTest(unittest.TestCase):
     """The 100 % mark: the token count over LOAD_SUSTAIN_S with half the slots decoding, never one second's figure."""
