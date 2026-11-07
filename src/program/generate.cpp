@@ -523,6 +523,20 @@ bool gate_evict_env() {
     }();
     return on;
 }
+// STRATA_PARK_BORROW=1 (default off; extends upstream's borrow, c9e571e0 #1164): a borrow also needs the match to be
+// less than half of the parked conversation (ConversationCache::borrows' `shallow`), and a layer split borrows too.
+// Upstream's borrow restores a prefix of the parked image (conversation_snapshot_restore_prefix) and needs one GPU; on
+// a split the image is taken and restored whole as before (stage images, draftless slot images, the K/V growth), the
+// borrower copies the checkpoints up to its resume point with their stage parts (conversation_borrow_checkpoints), and
+// the image goes back to its LRU place (ConversationCache::put_back) for its own conversation's next turn; a failed
+// checkpoint copy takes it, as off.  Never from the SSD tier (its load consumes the file).  Off: as upstream
+bool park_borrow_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PARK_BORROW");
+        return v && v[0] != '0';
+    }();
+    return on;
+}
 
 // perf-review D-4: the lent slots are refilled with queued copies and one wait; STRATA_REFILL_BLOCKING=1 waits on each
 // A file-backed arena on AMD (STRATA_ARENA_MMAP; the engine raises ROCclr's pin-in-place threshold, see main): an
@@ -17647,10 +17661,15 @@ int main(int argc, char** argv) {
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
             // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
-            // (a layer split restores whole stage images only, so it never borrows; a batch slot that holds a longer
+            // (a layer split restores whole stage images only, so it borrows only as below; a batch slot that holds a longer
             // start of this prompt wins as before; an image read back from the disk tier is restored whole)
             bool borrow = !from_tier && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
-                          conversations.borrows(parked);
+                          conversations.borrows(parked, park_borrow_env());
+            // STRATA_PARK_BORROW on a layer split: decided before take() (the rule reads the entry); the entry is taken
+            // as without it, so the outgoing park below counts it as held and can neither evict nor supersede it, and
+            // restored whole - only what happens after the restore differs (put back, below)
+            bool borrow_whole = !from_tier && !stages.empty() && park_borrow_env() &&
+                                parked.tokens > std::max(resume, slot_tokens) && conversations.borrows(parked, true);
             if (!from_tier && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
@@ -17985,30 +18004,77 @@ int main(int argc, char** argv) {
                                  mtp.kv_state().kv_mode, "ram",
                                  (long long) (mtp.kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
                 }
-                live = std::move(incoming->live.ids);
-                live_imgs = std::move(incoming->live.imgs);
-                if (stages.empty()) {
-                    checks = std::move(incoming->checkpoints);
-                } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
-                    strata::core::ConversationCheckpointSplit cs;
-                    cs.stage0 = std::move(incoming->checkpoints);
-                    for (auto& si : incoming->stage_images) cs.parts.push_back(std::move(si.checkpoints));
-                    if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
+                const int64_t donor_tokens = (int64_t) incoming->live.ids.size();
+                // STRATA_PARK_BORROW on a layer split: the checkpoint copy is tried before the branch is chosen.  It
+                // allocates (about 120 MB a checkpoint, a bad_alloc is reachable) and fails when the stage chains do
+                // not line up; a borrow without its checkpoint would find none at the mount below and end the serve
+                // loop.  A failed copy takes the image instead, as with the switch off - the take moves, it allocates
+                // nothing
+                std::vector<ConvCheckpoint> lent_checks;
+                bool borrow_failed = false;
+                if (borrow_whole && !strata::core::conversation_borrow_checkpoints(*incoming, [&](const ConvCheckpoint& c) {
+                        return (int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs);
+                    }, lent_checks)) {
+                    lent_checks.clear();
+                    borrow_whole = false;
+                    borrow_failed = true;
                 }
-                cvec_cached = incoming->cvec;
-                resume = parked.tokens;
-                from_live = parked.live;
-                if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
-                    std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
-                    for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
+                if (borrow_whole) {
+                    // the session holds the donor's whole image now, as after a take, and this request rewrites every
+                    // cell past parked.tokens: it needs the donor's checkpoints up to there (copied above, with their
+                    // stage parts) and nothing else - the donor keeps everything for its own next turn.  No retain():
+                    // those K/V pages are the donor's and go back with it; the outgoing session's retained K/V goes,
+                    // as retain() replaces it on the take path
+                    live = incoming->live.ids;
+                    live_imgs = incoming->live.imgs;
+                    checks = std::move(lent_checks);
+                    cvec_cached = incoming->cvec;
+                    resume = parked.tokens;
+                    from_live = false;
+                    conversations.take_reuse();
+                    const size_t copied = checks.size();
+                    const bool back = conversations.put_back(std::move(*incoming), parked.serial);
+                    incoming.reset();
+                    lent_slot = -1;   // (the main session holds a copy of the parked conversation's start now)
+                    conversations.count_borrow();
+                    std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld of a parked %lld-token "
+                                         "conversation (checkpoint) in %.1f ms; parked=%zu bytes=%zu checkpoints=%zu "
+                                         "borrowed=%zu%s\n",
+                                 (long long) resume, (long long) donor_tokens,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.size(), conversations.bytes(), copied, conversations.borrowed(),
+                                 back ? "" : " (not parked again: superseded, or evicted for room)");
+                } else {
+                    live = std::move(incoming->live.ids);
+                    live_imgs = std::move(incoming->live.imgs);
+                    if (stages.empty()) {
+                        checks = std::move(incoming->checkpoints);
+                    } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
+                        strata::core::ConversationCheckpointSplit cs;
+                        cs.stage0 = std::move(incoming->checkpoints);
+                        for (auto& si : incoming->stage_images) cs.parts.push_back(std::move(si.checkpoints));
+                        if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
+                    }
+                    cvec_cached = incoming->cvec;
+                    resume = parked.tokens;
+                    from_live = parked.live;
+                    if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                        std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
+                        for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
+                        conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
+                    }
+                    incoming.reset(); // Running-state/checkpoint copies are no longer needed.
+                    lent_slot = -1;   // (the main session holds the parked conversation now)
+                    // STRATA_PARK_BORROW on: the donor's length too, so a take tells its cost without byte arithmetic
+                    char donor[48] = "";
+                    if (park_borrow_env())
+                        std::snprintf(donor, sizeof donor, " of %lld", (long long) donor_tokens);
+                    std::fprintf(stderr, "strata serve: conversation cache: restored %lld%s tokens (%s) in %.1f ms; parked=%zu bytes=%zu%s%s\n",
+                                 (long long) resume, donor, from_live ? "live" : "checkpoint",
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.size(), conversations.bytes(), from_tier ? " from=disk" : "",
+                                 borrow_failed ? " (borrow failed (copy), taken)" : "");
                 }
-                incoming.reset(); // Running-state/checkpoint copies are no longer needed.
-                lent_slot = -1;   // (the main session holds the parked conversation now)
-                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu%s\n",
-                             (long long) resume, from_live ? "live" : "checkpoint",
-                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes(), from_tier ? " from=disk" : "");
             }
             if (want_cvec != cvec_cached) {
                 live_ok = false;

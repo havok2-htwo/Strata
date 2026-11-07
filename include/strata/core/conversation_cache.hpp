@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -293,6 +294,38 @@ inline bool conversation_image_same(const SavedConversation& a, const SavedConve
     return true;
 }
 
+// STRATA_PARK_BORROW on a layer split: the checkpoints a borrower gets of the donor image `e`, copied (the donor
+// keeps its own): the ones `keep` accepts (the caller's: at or below the resume point and on the prompt's path).
+// With a layer split each comes with its stage parts, the same index of every stage image's chain (a restored image
+// holds them index-aligned, as conversation_checkpoints_merge expects of a whole image), and they are merged into
+// the checkpoint layout the session runs with.  False (and `out` empty): the stage chains do not line up, or a copy
+// failed for memory - the caller then has no checkpoint and must not borrow: it takes the image instead (the take
+// moves the checkpoints and allocates nothing), so the copy runs before the borrow/take branch is chosen.
+template<class Keep>
+bool conversation_borrow_checkpoints(const SavedConversation& e, Keep&& keep, std::vector<ConversationCheckpoint>& out) {
+    out.clear();
+    try {
+        if (e.stage_images.empty()) {
+            for (const auto& c : e.checkpoints)
+                if (keep(c)) out.push_back(c);
+            return true;
+        }
+        for (const auto& si : e.stage_images)
+            if (si.checkpoints.size() != e.checkpoints.size()) return false;
+        ConversationCheckpointSplit cs;
+        cs.parts.resize(e.stage_images.size());
+        for (size_t j = 0; j < e.checkpoints.size(); ++j) {
+            if (!keep(e.checkpoints[j])) continue;
+            cs.stage0.push_back(e.checkpoints[j]);
+            for (size_t k = 0; k < e.stage_images.size(); ++k) cs.parts[k].push_back(e.stage_images[k].checkpoints[j]);
+        }
+        return conversation_checkpoints_merge(std::move(cs), out);
+    } catch (const std::bad_alloc&) {
+        out.clear();
+        return false;
+    }
+}
+
 /// `c` holds the state `ids` (with `images`) describes, or a continuation of it: its tokens start with `ids` and
 /// its pictures below ids.size() are exactly `images`.  What an idle batch slot holds is then parked already (or
 /// a longer continuation is), so the slot need not park it again before an admission overwrites it.
@@ -441,8 +474,12 @@ public:
     // re-rendered the last reply), whose tail is stale: that is still taken.  So is a match that reaches a pinned
     // shared prefix (pin=N): a borrow copies the checkpoints up to the match, and taking it instead keeps one
     // conversation holding the pin, as pin=N expects.
-    bool borrows(const Match& m) const {
+    // `shallow` (STRATA_PARK_BORROW=1): also less than half of the entry (2 * match < its live length), so the
+    // conversation re-rendering a few dozen tokens before its end still takes - the deepest-checkpoint rule alone
+    // would keep a stale copy behind every such turn.
+    bool borrows(const Match& m, bool shallow = false) const {
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
+        if (shallow && 2 * (uint64_t) m.tokens >= (uint64_t) entries_[m.index].live.ids.size()) return false;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
             if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
@@ -470,6 +507,59 @@ public:
     bool guard_blocked() const { return guard_blocked_; }
     size_t borrowed() const { return borrowed_; }
     void count_borrow() { ++borrowed_; }
+
+    // STRATA_PARK_BORROW on a layer split: there a borrow takes the entry (take(), so the outgoing park counts it as
+    // held and can neither evict nor supersede it), restores it whole, copies the checkpoints it needs and puts it
+    // back here, at the LRU place its identity `serial` names (the Match's; 0: never parked, the young end).  Nothing
+    // is allocated.  What would have happened to it had it stayed parked happens now: an entry parked after it that
+    // supersedes it (the same conversation went on elsewhere while it was out) drops it, and the slot count and
+    // budget hold as for put(), the oldest entry going first - which may be this one.  The retained K/V goes (the
+    // restore described this image, not the session).  True: parked again; false: superseded, evicted or too big
+    // (freed, or the eviction sink has it).
+    bool put_back(SavedConversation&& image, uint64_t serial) {
+        const size_t n = image.bytes();
+        reuse_ = {};
+        if (!enabled() || n > budget_) return false;
+        if (serial == 0 || serial >= next_serial_) serial = next_serial_++;
+        {
+            // drop_superseded's own rules, run by each later entry against this image alone
+            std::deque<SavedConversation> rest = std::exchange(entries_, {});
+            std::deque<uint64_t> rest_serials = std::exchange(serials_, {});
+            const size_t rest_bytes = std::exchange(bytes_, n);
+            const uint64_t rest_guard = std::exchange(guarded_, 0);
+            entries_.push_back(std::move(image));
+            serials_.push_back(serial);
+            bool superseded = false;
+            for (size_t i = 0; i < rest.size() && !superseded; ++i)
+                superseded = rest_serials[i] > serial &&
+                             drop_superseded(rest[i].live.ids, rest[i].live.imgs, rest[i].checkpoints, rest[i].cvec) > 0;
+            if (!superseded) image = std::move(entries_.front());
+            entries_ = std::move(rest);
+            serials_ = std::move(rest_serials);
+            bytes_ = rest_bytes;
+            guarded_ = rest_guard;
+            if (superseded) return false;
+        }
+        size_t at = 0;
+        while (at < serials_.size() && serials_[at] < serial) ++at;
+        entries_.insert(entries_.begin() + (std::ptrdiff_t) at, std::move(image));
+        serials_.insert(serials_.begin() + (std::ptrdiff_t) at, serial);
+        bytes_ += n;
+        while (entries_.size() > slots_ || bytes_ > budget_) {
+            if (!evict_oldest(true)) {
+                // only pinned ones are left beside it: it goes (before it came back, everything else fit)
+                if (const size_t i = index_of(serial); i != SIZE_MAX) {
+                    bytes_ -= entries_[i].bytes();
+                    erase(i);
+                }
+                return false;
+            }
+            if (index_of(serial) == SIZE_MAX) return false;
+        }
+        ++put_back_;
+        return true;
+    }
+    size_t put_backs() const { return put_back_; }   // the images put_back() parked again
 
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
@@ -720,7 +810,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
-    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
+    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0, put_back_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
