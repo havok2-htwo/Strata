@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -487,7 +488,7 @@ public:
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
             // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
-            if (!evict_oldest()) return false;
+            if (!evict_oldest(true)) return false;
         }
         return true;
     }
@@ -504,14 +505,23 @@ public:
     // every such allocation of at least 64 KiB is its own mapping, munmap'ed here, and the memory is back with
     // the kernel when this returns; the small rest (under 64 KiB a buffer) stays with malloc.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
-    bool evict_oldest() {
+    // `spill` (make_room's evictions: the cache made room for another image): an eviction sink may keep the image
+    // (STRATA_CONV_TIER_DIR, conversation_tier.hpp).  The physical-RAM gate and a save's reclaim evict to get the memory
+    // back, so their victims are freed here at once - the sink only hears of them.
+    bool evict_oldest(bool spill = false) {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
             bytes_ -= entries_[i].bytes();
-            erase(i);
             ++evictions_;
-            return true;
+            if (!evict_sink_) {
+                erase(i);
+                return true;
+            }
+            SavedConversation image = std::move(entries_[i]);
+            erase(i);
+            evict_sink_(std::move(image), spill);
+            return true;   // (whatever the sink left of `image` is freed here)
         }
         return false;
     }
@@ -529,6 +539,9 @@ public:
             if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
         return std::nullopt;
     }
+    /// Where evicted images go (none: freed).  Never drop_superseded's or clear()'s: those are not wanted any more.
+    using EvictSink = std::function<void(SavedConversation&&, bool spill)>;
+    void set_evict_sink(EvictSink sink) { evict_sink_ = std::move(sink); }
 
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
     // may carry the poison.  Returns how many were parked.
@@ -714,6 +727,7 @@ private:
     uint64_t next_serial_ = 1, guarded_ = 0;
     bool guard_blocked_ = false;
     bool supersede_prefix_ = false;   // drop_superseded by tokens (set_supersede_prefix)
+    EvictSink evict_sink_;            // set_evict_sink
     ConversationKvReuse reuse_;
 };
 
