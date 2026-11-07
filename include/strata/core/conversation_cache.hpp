@@ -209,6 +209,10 @@ inline std::vector<ConversationCheckpoint> conversation_checkpoints_stage_copy(
         part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned; part.slot_turn = c.slot_turn;
         part.gdn = state.gdn; part.ple = state.ple; part.tails = state.tails; part.dead = state.dead;
         part.block_pos = state.block_pos;
+        if (k == 0) {   // stage0 is the checkpoint itself in split: its prompt plan and VRAM copy tag too
+            part.plan = c.plan;
+            part.dev_tag = c.dev_tag;
+        }
         out.push_back(std::move(part));
     }
     return out;

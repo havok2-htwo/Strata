@@ -625,6 +625,7 @@ int main() {
         chain[2].pinned = true;
         chain[0].tails.assign(16, 4);
         chain[2].stage_parts[0].dead.assign(8, 6);
+        chain[2].plan.chunk = 4096; chain[2].plan.from = 0; chain[2].plan.to = 9000;
         const auto before = chain;
         auto moved = conversation_checkpoints_split(std::vector<ConversationCheckpoint>(chain), 2);
         for (size_t k = 0; k <= 2; ++k) {
@@ -633,6 +634,10 @@ int main() {
             bool equal = copied.size() == want.size();
             for (size_t j = 0; equal && j < copied.size(); ++j) equal = conversation_checkpoint_same(copied[j], want[j]);
             check(equal, "stage copy == the split's list for that stage");
+            bool plans = true;   // (the prompt plan rides with stage 0's list only, as split leaves it)
+            for (size_t j = 0; plans && j < copied.size(); ++j)
+                plans = copied[j].plan.chunk == want[j].plan.chunk && copied[j].plan.to == want[j].plan.to;
+            check(plans, "stage copy keeps the prompt plan where split does");
             size_t bytes_c = 0, bytes_w = 0;   // what a parked image is charged: the copy a capture makes of the list
             for (const auto& c : copied) bytes_c += c.bytes();
             for (const auto& c : std::vector<ConversationCheckpoint>(want)) bytes_w += c.bytes();
