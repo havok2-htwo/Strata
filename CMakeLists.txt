@@ -404,6 +404,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(split_walk_test tests/program/split_walk_test.cpp)
   target_include_directories(split_walk_test PRIVATE include)
   add_test(NAME split_walk_test COMMAND split_walk_test)
+  # STRATA_SLOT_CHAIN_REUSE / STRATA_GIVEBACK_CHECKS: which checkpoints an idle batch slot hands to a request, the order
+  # of a slot's sources (against the loop as it was, switch off) and what a give-back does with the slot (header-only, CPU)
+  add_executable(slot_chain_test tests/program/slot_chain_test.cpp)
+  target_include_directories(slot_chain_test PRIVATE include)
+  add_test(NAME slot_chain_test COMMAND slot_chain_test)
 
   # the prompt planner's host-memory model (#2824): header-only, no GPU
   add_executable(prefill_plan_test tests/program/prefill_plan_test.cpp)

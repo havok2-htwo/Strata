@@ -127,6 +127,7 @@
 #include <unistd.h>
 #endif
 #include "strata/program/pipe_probe.hpp"
+#include "strata/program/slot_chain.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
@@ -534,6 +535,35 @@ bool park_borrow_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PARK_BORROW");
         return v && v[0] != '0';
+    }();
+    return on;
+}
+// STRATA_SLOT_CHAIN_REUSE=1 (read once; off by default): with STRATA_SLOT_PARK an idle slot's chain (the root and
+// periodic checkpoints its prompt was read with, kept for its image) is a source for a request too, not only the
+// slot's turn checkpoint and its end.  A request that parts from the slot's conversation before the turn checkpoint
+// but after a chain checkpoint then continues from the slot's K/V below it and that checkpoint's state instead of
+// reading from 0 (or from the conversation cache, whose copy of the slot is only made when the slot is overwritten).
+// The slot's cells below the checkpoint are the ones its image would carry, so the state is the one a restore of the
+// image and a mount of the same checkpoint gives.  The slot keeps its conversation and its image as before; the main
+// session gets copies of that checkpoint and of the shorter ones of the chain (its root first)
+bool slot_chain_reuse_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SLOT_CHAIN_REUSE");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+// STRATA_GIVEBACK_CHECKS=1 (read once; off by default): a slot that gives back everything it holds (a request goes on
+// with its conversation in the main sessions) moves its own checkpoints - the turn checkpoint of the request it served
+// - into the main session when the request is admitted to that same slot (whose admission drops them), instead of
+// copying them (~112 MB of host vectors each).  The give-back hands them over either way (#2526: the slot's checkpoints
+// that are prefixes of the tokens copied back); copied when admitted elsewhere, so the untouched slot still serves a
+// sibling from them, and nothing moves from a yielded read the slot keeps for later.  It also names them in the
+// give-back's log line
+bool giveback_checks_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GIVEBACK_CHECKS");
+        return v && v[0] != '\0' && v[0] != '0';
     }();
     return on;
 }
@@ -17551,6 +17581,10 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
+            // STRATA_SLOT_CHAIN_REUSE: slot_ck is one of the slot's chain (sl.chain), not of its own checkpoints
+            namespace sch = strata::program::slot_chain;
+            bool slot_ck_chain = false;
+            const bool slot_chain_on = slot_park_on && slot_chain_reuse_env();
             if (o.prompt_cache > 0 && req_imgs.empty())
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
@@ -17560,17 +17594,22 @@ int main(int argc, char** argv) {
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
                     if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
-                    if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
+                    // the slot's end, its own checkpoints, then (STRATA_SLOT_CHAIN_REUSE) an idle slot's chain: its
+                    // cells below a chain checkpoint that is a prefix of its tokens still hold that checkpoint's history
+                    // (nothing has written the slot since it ended: `cached`), so the copy below is the slot's image
+                    // restored and that checkpoint mounted (slot_chain.hpp)
+                    const sch::SlotPick pk = sch::scan_slot(
+                        sl, idle_source, slot_chain_on, stages.size(), std::max(resume, slot_tokens),
+                        [&](const std::vector<int32_t>& v) { return starts_with(v, {}); },
+                        [&](const ConvCheckpoint& c) { return starts_with(c.ids, c.imgs); });
+                    if (pk.kind != sch::Source::none) {
                         slot_source = b;
-                        slot_tokens = (int64_t) sl.ids.size();
-                        slot_ck = nullptr;
+                        slot_tokens = pk.tokens;
+                        slot_ck = pk.kind == sch::Source::own     ? &sl.checks[(size_t) pk.index]
+                                  : pk.kind == sch::Source::chain ? &sl.chain[(size_t) pk.index]
+                                                                  : nullptr;
+                        slot_ck_chain = pk.kind == sch::Source::chain;
                     }
-                    for (const ConvCheckpoint& c : sl.checks)
-                        if ((int64_t) c.ids.size() > std::max(resume, slot_tokens) && starts_with(c.ids, c.imgs)) {
-                            slot_source = b;
-                            slot_tokens = (int64_t) c.ids.size();
-                            slot_ck = &c;
-                        }
                 }
             // #2228: a checkpoint or the live state whose TOKENS this prompt starts with, deeper than what is reused, but
             // whose pictures differ (a picture is its grid and the hash of its embeddings: an image encoded again with
@@ -17861,8 +17900,16 @@ int main(int argc, char** argv) {
                     // copies of this conversation a turn back - whose deepest checkpoint the chain holds again - go
                     // as superseded (#342) instead of taking a parked entry each until the cache evicts another chat.
                     // STRATA_SLOT_CKPT_MOVE: the slot this request continues in drops its checkpoints at the
-                    // admission, so they move (the one continued from moves on into the slot then: moved_in)
-                    const bool move_cks = slot_ckpt_move_env() && admit_slot == slot_source;
+                    // admission, so they move (the one continued from moves on into the slot then: moved_in).
+                    // STRATA_GIVEBACK_CHECKS: the same for a slot that gave back all it holds (gb.hand_move: its
+                    // own checkpoints move instead of being copied).  Never after a chain checkpoint
+                    // (STRATA_SLOT_CHAIN_REUSE): the slot keeps its conversation, which parts from this one, for its image
+                    const sch::GiveBack gb = sch::giveback_plan(
+                        slot_park_on, slot_ck_chain ? sch::Source::chain : slot_ck != nullptr ? sch::Source::own
+                                                                                            : sch::Source::end,
+                        giveback_checks_env(), bs[(size_t) slot_source].partial, admit_slot == slot_source);
+                    const bool move_cks =
+                        !slot_ck_chain && ((slot_ckpt_move_env() && admit_slot == slot_source) || gb.hand_move);
                     const int64_t ck_len = slot_ck != nullptr ? (int64_t) slot_ck->ids.size() : -1;
                     std::vector<ConvCheckpoint>& sc = bs[(size_t) slot_source].checks;
                     // a shorter checkpoint comes along only when it is a prefix of the tokens copied back (text only):
@@ -17900,6 +17947,24 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata batch: slot %d: its shorter checkpoints were not all copied (out of "
                                              "memory); the rest are skipped\n", slot_source);
                     }
+                    // STRATA_SLOT_CHAIN_REUSE: the slot's shorter chain checkpoints come along too (copies: the slot
+                    // keeps its chain, its own checkpoints and its image for the conversation it holds, which is parked
+                    // when the slot is overwritten, as without the switch), so the main session's checkpoints hold the
+                    // conversation's root as after a read from 0
+                    if (slot_ck_chain) {
+                        const BSlot& sl = bs[(size_t) slot_source];
+                        const int at = (int) (slot_ck - sl.chain.data());
+                        auto starts = [&](const ConvCheckpoint& c) { return starts_with(c.ids, c.imgs); };
+                        try {
+                            for (size_t i : sch::chain_along(sl.chain, sl.ids, stages.size(), at, starts))
+                                if (std::none_of(checks.begin(), checks.end(),
+                                                 [&](const ConvCheckpoint& k) { return k.ids == sl.chain[i].ids; }))
+                                    checks.push_back(sl.chain[i]);
+                        } catch (const std::bad_alloc&) {
+                            std::fprintf(stderr, "strata batch: slot %d: its shorter chain checkpoints were not all "
+                                                 "copied (out of memory); the rest are skipped\n", slot_source);
+                        }
+                    }
                     if (slot_ck != nullptr) {
                         for (ConvCheckpoint& c : checks)   // the main session's chain has it now
                             if ((int64_t) c.ids.size() == ck_len) {
@@ -17914,9 +17979,12 @@ int main(int argc, char** argv) {
                     live_imgs.clear();
                     resume = slot_tokens;
                     from_live = true;
-                    if (slot_park_on) {
+                    const size_t own_n = checks.size();   // (STRATA_GIVEBACK_CHECKS' log: the slot's own ones)
+                    if (slot_park_on && !slot_ck_chain) {
                         // STRATA_SLOT_PARK: the conversation goes on here, so the slot's image goes, and the chain its
-                        // prompt was read with comes along (the cells below each checkpoint are the ones just copied)
+                        // prompt was read with comes along (the cells below each checkpoint are the ones just copied).
+                        // Not after a chain checkpoint (STRATA_SLOT_CHAIN_REUSE): the slot parks its own when
+                        // it is overwritten
                         slot_park_discard(slot_source);
                         for (ConvCheckpoint& c : bs[(size_t) slot_source].chain) {
                             bool held = false;
@@ -17927,9 +17995,15 @@ int main(int argc, char** argv) {
                         }
                         bs[(size_t) slot_source].chain.clear();
                     }
+                    char what[96];
+                    if (gb.hand_checks && own_n > 0)   // STRATA_GIVEBACK_CHECKS (its log only)
+                        std::snprintf(what, sizeof what, "all it holds, and %zu checkpoint%s of its own%s", own_n,
+                                      own_n == 1 ? "" : "s", gb.hand_move ? ", moved" : "");
+                    else
+                        std::snprintf(what, sizeof what, "%s", slot_ck_chain ? "a checkpoint of its chain" :
+                                      slot_ck != nullptr ? "its turn checkpoint" : "all it holds");
                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
-                                 "%.1f ms\n", slot_source, (long long) slot_tokens,
-                                 slot_ck != nullptr ? "its turn checkpoint" : "all it holds",
+                                 "%.1f ms\n", slot_source, (long long) slot_tokens, what,
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                 }
             }
