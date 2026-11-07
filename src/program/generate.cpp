@@ -12408,6 +12408,15 @@ int main(int argc, char** argv) {
                                        // (STRATA_CKPT_ASYNC, STRATA_PARK_ASYNC) land first, as before a SAVE
                             strata::core::conversation_checkpoint_join(nullptr);
                             strata::core::conversation_park_join();
+                            // and the copies' tokens go here: their deleters release the image's STRATA_PARK_VRAM_MIB
+                            // slot, which only the host thread may touch (the writer frees the image on its own)
+                            auto spend = [](strata::core::SavedConversation& im) {
+                                im.pending.reset();
+                                im.live_pending.reset();
+                                for (auto& k : im.kv) k.pending.reset();
+                            };
+                            spend(image);
+                            for (auto& si : image.stage_images) spend(si);
                         }
                         tier->evicted(std::move(image), spill);
                     });
