@@ -1592,6 +1592,9 @@ const MmqPlan& mmq_plan() {
                 if (mmq::overread_bytes(gt, N) != 0 || mmq::overread_bytes(dt, 640) > mmq::kSlotGuard) continue;
                 if (f.up_off != mmq::matrix_bytes(gt, 1280, N) / 2 || f.down_off != 2 * f.up_off) continue;
                 if (mmq::matrix_bytes(dt, N, 640) != f.bytes - f.down_off) continue;
+                // an NVFP4 layer's per-expert scales (tail_off) sit at the group position the scaled swiglu and the
+                // down scales index; a direct group's compact gathers would put them elsewhere
+                if (f.tail_off) continue;
                 p.direct[(size_t) l] = 1;
                 p.d_over[(size_t) l] = (uint32_t) mmq::overread_bytes(dt, 640);
                 ++nd;
