@@ -376,6 +376,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
   add_test(NAME gguf_geometry_test COMMAND gguf_geometry_test)
+  # --vision with --batch: the M-RoPE table's slot regions, their bases and when an admission copies the main region
+  # into a slot's, with a host model of the table as the rope kernels read it (header-only, CPU)
+  add_executable(mrope_regions_test tests/program/mrope_regions_test.cpp)
+  target_include_directories(mrope_regions_test PRIVATE include)
+  add_test(NAME mrope_regions_test COMMAND mrope_regions_test)
 
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)
