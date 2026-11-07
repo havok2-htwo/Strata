@@ -334,6 +334,30 @@ bool batch_self_commit_on() { static const bool v = env_on("STRATA_BATCH_SELF_CO
 // streamed KV cache (a row's block resolve could evict the blocks an earlier row of the same slot selected).
 bool qsa_slots_on() { static const bool v = env_on("STRATA_QSA_SLOTS"); return v; }
 #define g_qsa_slots (qsa_slots_on())
+// STRATA_QSA_SLOTS_STREAM=1 (opt-in, with STRATA_QSA_SLOTS=1): the slots launches also with a streamed KV cache, when
+// every row of the window is another slot's.  Each row then resolves its own map (its own page table, VRAM slots and
+// host copy) after the rows' top-k and before their attention; no row's resolve touches another row's blocks.
+bool qsa_slots_stream_on() { static const bool v = env_on("STRATA_QSA_SLOTS_STREAM"); return v; }
+
+// which decode attention a batch window's QSA layer records, said once per path: the sm_86 defaults' STRATA_ATTN_DAILY=1
+// makes the slots launcher decline, so STRATA_QSA_SLOTS(_STREAM) runs per-row launches without another sign
+enum BatchAttnPath { kAttnRows, kAttnSlots, kAttnSlotsStream, kAttnPerRow, kAttnDaily, kAttnPaths };
+void tell_batch_attn(BatchAttnPath path) {
+    static std::atomic<unsigned> told{0};
+    if (told.fetch_or(1u << path) & (1u << path)) return;
+    static const char* const what[kAttnPaths] = {
+        "rows (STRATA_BATCH_ATTN_ROWS=1: one launch per step for the window's rows)",
+        "slots (STRATA_QSA_SLOTS=1: up to 8 rows per launch)",
+        "slots-stream (STRATA_QSA_SLOTS_STREAM=1: slots launches on a streamed KV cache, each row resolved first)",
+        "per-row (one launch per row: STRATA_QSA_SLOTS off, or a streamed KV cache without STRATA_QSA_SLOTS_STREAM / "
+        "with two rows of one slot)",
+        "daily (per-row: the slots launcher declined - PR #540's kernel, STRATA_ATTN_DAILY=1 / pre-sm_75, or mixed KV "
+        "formats)",
+    };
+    const char* daily = std::getenv("STRATA_ATTN_DAILY");
+    std::fprintf(stderr, "strata verify: batch decode attention: %s; STRATA_ATTN_DAILY=%s\n", what[path],
+                 daily != nullptr ? daily : "(unset)");
+}
 
 // every row of a batch window is another slot's (no slot has proposal rows)
 bool one_row_per_slot(const int* rows, int S) {
@@ -1416,6 +1440,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
     // STRATA_BATCH_SELF_COMMIT: the window keeps its rows (no commit graph, nothing to snapshot for one)
     const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
+    // STRATA_QSA_SLOTS_STREAM: no two rows of the window share a slot's streamed K/V
+    const bool rows_own_slots = batch_rec_ && qsa_slots_stream_on() && one_row_per_slot(brow_, T);
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
@@ -2050,6 +2076,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 10, grp);
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
+                                         // (STRATA_QSA_SLOTS_STREAM: unless every row is another slot's)
                 if (batch_rec_ && g_qsa_slots)
                     for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
                 // STRATA_BATCH_ATTN_ROWS=1: the window's rows in ONE launch per step - scores with each row's
@@ -2080,8 +2107,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                attn_ + tb * NH * HD, n_rows, cs);
+                    tell_batch_attn(kAttnRows);
                 } else
-                if (batch_rec_ && g_qsa_slots && !streamed) {
+                if (batch_rec_ && g_qsa_slots && (!streamed || rows_own_slots)) {
                     // the rows' block scores, top-k and attention, up to 8 rows per launch.  The rows only read
                     // their slots' keys and K/V here and write their own scores/sel/scratch/attn rows, so running
                     // each step for all rows before the next is the per-row loop's result
@@ -2104,10 +2132,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                  1, max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
                         qsa_block_topk(scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m, max_blocks_,
                                        cap_, s, sel_ + (size_t) t0 * cap_, cs);
-                        if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
-                                                   step_ + t0 * kStepCount, cap_, s,
-                                                   attn_scratch_ + (size_t) t0 * attn_scratch_floats_,
-                                                   attn_ + t0 * NH * HD, m, cs))
+                        // STRATA_QSA_SLOTS_STREAM: each row's selected blocks resident, as the per-row loop has them
+                        // before its attention (a no-op for a row whose cache is not streamed)
+                        if (streamed)
+                            for (int t = t0; t < t0 + m; ++t)
+                                qsa_kv_resolve(slot_ss(t).qsa_states[qi], *g_, sel_ + (size_t) t * cap_,
+                                               step_ + t * kStepCount, 1, cap_, cs);
+                        const bool slots_ran = qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
+                                                                     step_ + t0 * kStepCount, cap_, s,
+                                                                     attn_scratch_ + (size_t) t0 * attn_scratch_floats_,
+                                                                     attn_ + t0 * NH * HD, m, cs);
+                        tell_batch_attn(!slots_ran ? kAttnDaily : streamed ? kAttnSlotsStream : kAttnSlots);
+                        if (!slots_ran)
                             for (int t = t0; t < t0 + m; ++t)
                                 qsa_decode_attn_batch(qcur_ + t * NH * HD, px.p[t - t0], sel_ + (size_t) t * cap_,
                                                       step_ + t * kStepCount, cap_, s,
@@ -2115,6 +2151,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                       attn_ + t * NH * HD, 1, cs);
                     }
                 } else if (batch_rec_) {   // each row selects and attends over its own slot's K/V
+                    tell_batch_attn(kAttnPerRow);
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + t * IQ * ID, step_ + t * kStepCount, 1,

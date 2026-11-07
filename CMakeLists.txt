@@ -628,6 +628,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_slots_parity_lanecell COMMAND qsa_slots_parity)
     set_tests_properties(qsa_slots_parity qsa_slots_parity_lanecell PROPERTIES SKIP_RETURN_CODE 77)
     set_tests_properties(qsa_slots_parity_lanecell PROPERTIES ENVIRONMENT "STRATA_ATTN_LANECELL=1")
+    # STRATA_QSA_SLOTS_STREAM: the same on streamed K/V (each row's resolve between the rows' top-k and their
+    # attention) against the per-row resolve-then-attend loop, with evicting slot pools, bitwise.  STRATA_ATTN_DAILY=0:
+    # with the Daily's kernel (the 12.0 default) the slots launcher declines and the test would only skip
+    add_executable(qsa_slots_stream_parity src/kernels/qsa_slots_stream_parity.cpp)
+    target_include_directories(qsa_slots_stream_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_slots_stream_parity PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME qsa_slots_stream_parity COMMAND qsa_slots_stream_parity)
+    add_test(NAME qsa_slots_stream_parity_lanecell COMMAND qsa_slots_stream_parity)
+    set_tests_properties(qsa_slots_stream_parity qsa_slots_stream_parity_lanecell PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(qsa_slots_stream_parity PROPERTIES ENVIRONMENT "STRATA_ATTN_DAILY=0")
+    set_tests_properties(qsa_slots_stream_parity_lanecell PROPERTIES ENVIRONMENT
+                         "STRATA_ATTN_LANECELL=1;STRATA_ATTN_DAILY=0")
     # fork: the Daily's decode attention (STRATA_ATTN_DAILY=1: PR #540's chunk kernel on every card and the bounded
     # merge) against upstream's kernels, bitwise; the production entries checked with the variable off and on
     add_executable(qsa_merge_daily_parity src/kernels/qsa_merge_daily_parity.cpp)
