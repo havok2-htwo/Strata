@@ -36,6 +36,10 @@ struct ConversationCheckpoint {
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
     // mark only: it is not in the session file, a request that pins the same prefix again sets it.
     bool pinned = false;
+    // STRATA_SLOT_PARK: the turn checkpoint a batch slot's conversation was parked with (its own, not one of the chain
+    // it was admitted with).  Once that conversation goes on, the next slot image of it does not carry this one along
+    // (it holds the new turn's).  A run-time mark only, not in the session file.
+    bool slot_turn = false;
     // --prefill-pipe on a layer split: the plan a prompt segment [from, to) is read in - its chunk (0: none), the loan
     // its buffers were laid out for (which experts the prompt reads in place and which it streams: that sets bits
     // too), the pipe value it was planned with, whether it is one chunk and whether the plan changed the buffers'
@@ -129,6 +133,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
             part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned;
+            part.slot_turn = c.slot_turn;
             out.parts[k].push_back(std::move(part));
         }
     }
@@ -176,23 +181,32 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
 
 /// What conversation_checkpoints_split(checks, stages) puts in stage `k`'s list (0: `stage0`, k >= 1: `parts[k - 1]`),
 /// COPIED, so `checks` stays as it is: a capture that runs beside the serve loop (STRATA_PARK_CAPTURE) reads the chain
-/// while the loop may read it too.  Without a split (stages == 0) every checkpoint as it is.
+/// while the loop may read it too.  Without a split (stages == 0) every checkpoint as it is.  `without_slot_turn`:
+/// the ones marked slot_turn are left out (STRATA_SLOT_PARK: the chain a batch slot's image takes along).
 inline std::vector<ConversationCheckpoint> conversation_checkpoints_stage_copy(
-        const std::vector<ConversationCheckpoint>& checks, size_t stages, size_t k) {
+        const std::vector<ConversationCheckpoint>& checks, size_t stages, size_t k, bool without_slot_turn = false) {
     std::vector<ConversationCheckpoint> out;
     if (stages == 0) {
-        out = checks;
+        if (!without_slot_turn) {
+            out = checks;
+            return out;
+        }
+        size_t n = 0;
+        for (const auto& c : checks) n += c.slot_turn ? 0 : 1;
+        out.reserve(n);
+        for (const auto& c : checks)
+            if (!c.slot_turn) out.push_back(c);
         return out;
     }
     if (k > stages) return out;
     size_t whole = 0;
-    for (const auto& c : checks) whole += c.stage_parts.size() == stages ? 1 : 0;
+    for (const auto& c : checks) whole += c.stage_parts.size() == stages && !(without_slot_turn && c.slot_turn) ? 1 : 0;
     out.reserve(whole);
     for (const auto& c : checks) {
-        if (c.stage_parts.size() != stages) continue;
+        if (c.stage_parts.size() != stages || (without_slot_turn && c.slot_turn)) continue;
         const ConversationCheckpoint& state = k == 0 ? c : c.stage_parts[k - 1];
         ConversationCheckpoint part;
-        part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned;
+        part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned; part.slot_turn = c.slot_turn;
         part.gdn = state.gdn; part.ple = state.ple; part.tails = state.tails; part.dead = state.dead;
         part.block_pos = state.block_pos;
         out.push_back(std::move(part));
@@ -211,6 +225,11 @@ struct SavedConversation {
     bool cvec = true;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+    /// The engine runs a drafter, but this image holds no draft-layer K/V: a batch slot's conversation
+    /// (STRATA_SLOT_PARK; slots in pipelined groups draft nothing).  It is validated and restored without the draft
+    /// layer, whose K/V below it then stays as it was - as after a slot's give-back: drafts may differ, tokens never.
+    /// A run-time mark only, not in a session file.
+    bool draftless = false;
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
@@ -237,6 +256,7 @@ struct SavedConversation {
 inline bool conversation_checkpoint_same(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
     if (a.ids != b.ids || a.imgs != b.imgs || a.gdn != b.gdn || a.ple != b.ple || a.tails != b.tails ||
         a.dead != b.dead || a.block_pos != b.block_pos || a.used != b.used || a.pinned != b.pinned ||
+        a.slot_turn != b.slot_turn ||
         a.stage_parts.size() != b.stage_parts.size()) return false;
     for (size_t i = 0; i < a.stage_parts.size(); ++i)
         if (!conversation_checkpoint_same(a.stage_parts[i], b.stage_parts[i])) return false;
@@ -250,7 +270,7 @@ inline bool conversation_kv_same(const ConversationKv& a, const ConversationKv& 
 /// Two parked images alike in every byte (STRATA_PARK_CAPTURE_VERIFY: a capture against another of the same state).
 inline bool conversation_image_same(const SavedConversation& a, const SavedConversation& b) {
     if (a.geometry != b.geometry || a.layer_lo != b.layer_lo || a.layer_hi != b.layer_hi || a.cvec != b.cvec ||
-        !conversation_checkpoint_same(a.live, b.live) || a.checkpoints.size() != b.checkpoints.size() ||
+        a.draftless != b.draftless || !conversation_checkpoint_same(a.live, b.live) || a.checkpoints.size() != b.checkpoints.size() ||
         a.kv.size() != b.kv.size() || a.stage_images.size() != b.stage_images.size()) return false;
     for (size_t i = 0; i < a.checkpoints.size(); ++i)
         if (!conversation_checkpoint_same(a.checkpoints[i], b.checkpoints[i])) return false;
@@ -520,8 +540,20 @@ public:
     // oldest-first eviction then pushed the parent conversation out after `slots` turns.  An entry without
     // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
     // shares the system prompt's root with it), is kept.  Returns how many were dropped.
+    //
+    // set_supersede_prefix(true) (STRATA_SUPERSEDE_PREFIX, implied by STRATA_SLOT_PARK) decides by tokens instead.
+    // With STRATA_SLOT_CKPT_MOVE a turn checkpoint moves into its batch slot, so a parked chain often holds only the
+    // system prompt's root, and the rule above then drops every other conversation that shares that root; a batch
+    // slot's image (STRATA_SLOT_PARK) holds only its turn checkpoint, so the chain rule never finds its predecessor.
+    // By prefix, an entry that holds no pinned prefix is superseded when its live tokens start the outgoing ones
+    // (this conversation, earlier), or when its deepest checkpoint starts them and is longer than the outgoing chain's
+    // shallowest checkpoint (deeper than any root the two may share).  A root alone never drops an entry.  The
+    // guarded donor stays either way.
+    void set_supersede_prefix(bool on) { supersede_prefix_ = on; }
+    bool supersede_prefix() const { return supersede_prefix_; }
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        if (supersede_prefix_) return drop_superseded_by_prefix(ids, images, checkpoints, cvec);
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -551,9 +583,23 @@ public:
     // next conversations borrow (borrows()).  Parking the slot (#2526) would drop that copy as superseded (#342: the slot's chain holds its
     // deepest checkpoint) and the root with it: every sibling then reads the shared prefix again (#4420, 0.2.6 -> 0.2.7: 323 ms -> 4130 ms
     // for a 5 K-token prefix).  True when drop_superseded(ids, images, checkpoints, cvec) would drop an entry that has a checkpoint the
-    // given chain does not hold.  Nothing is changed.
+    // given chain does not hold.  Nothing is changed.  With set_supersede_prefix: the entries the prefix rule would
+    // drop, and a checkpoint marked slot_turn does not count (a slot image's turn checkpoint, which the next image of
+    // that conversation leaves behind on purpose: STRATA_SLOT_PARK).
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        if (supersede_prefix_) {
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (!superseded_by_prefix(i, ids, images, checkpoints, cvec)) continue;
+                for (const auto& c : entries_[i].checkpoints) {
+                    if (c.slot_turn) continue;
+                    bool held = c.ids == ids && c.imgs == images;
+                    for (const auto& k : checkpoints) held = held || (k.ids == c.ids && k.imgs == c.imgs);
+                    if (!held) return true;
+                }
+            }
+            return false;
+        }
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -574,6 +620,21 @@ public:
         return false;
     }
     size_t superseded() const { return superseded_; }
+    size_t drop_superseded_by_prefix(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                                     const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        size_t dropped = 0;
+        for (size_t i = 0; i < entries_.size();) {
+            if (superseded_by_prefix(i, ids, images, checkpoints, cvec)) {
+                bytes_ -= entries_[i].bytes();
+                erase(i);
+                ++dropped;
+                continue;
+            }
+            ++i;
+        }
+        superseded_ += dropped;
+        return dropped;
+    }
     /// --conversation-cache-park-gain N: the longest parked entry this conversation's outgoing state supersedes, in
     /// tokens, 0 when it has none.  It is the entry drop_superseded() would remove, so the caller can tell whether a
     /// park now would only rewrite what a turn from now drops: the prefix such an entry holds is this conversation's
@@ -607,6 +668,30 @@ public:
     }
 
 private:
+    // set_supersede_prefix's rule for entry i (drop_superseded_by_prefix, supersedes_richer)
+    bool superseded_by_prefix(size_t i, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                              const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        // c's tokens, and the pictures among them, start the outgoing conversation
+        auto starts = [&](const ConversationCheckpoint& c) {
+            const size_t n = c.ids.size();
+            if (n == 0 || n > ids.size() || !std::equal(c.ids.begin(), c.ids.end(), ids.begin())) return false;
+            size_t j = 0;
+            for (const auto& image : images) {
+                if (image.start >= (int64_t) n) continue;
+                if (j == c.imgs.size() || !(c.imgs[j++] == image)) return false;
+            }
+            return j == c.imgs.size();
+        };
+        size_t root = 0;   // the outgoing chain's shallowest checkpoint (0: none - then only the live rule applies)
+        for (const auto& k : checkpoints)
+            if (!k.ids.empty() && (root == 0 || k.ids.size() < root)) root = k.ids.size();
+        const auto& e = entries_[i];
+        const ConversationCheckpoint* deepest = nullptr;
+        for (const auto& c : e.checkpoints)
+            if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+        const bool earlier = starts(e.live) || (deepest && root > 0 && deepest->ids.size() > root && starts(*deepest));
+        return e.cvec == cvec && !e.pinned() && earlier && !(guarded_ != 0 && serials_[i] == guarded_);
+    }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
@@ -617,6 +702,7 @@ private:
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;
     bool guard_blocked_ = false;
+    bool supersede_prefix_ = false;   // drop_superseded by tokens (set_supersede_prefix)
     ConversationKvReuse reuse_;
 };
 
