@@ -116,6 +116,58 @@ class AdmitOrderTest(unittest.TestCase):
             self.until(lambda: len(self.order) == 2, s=15.0)
         self.assertEqual(sorted(self.order), ["chat", "continuation"])
 
+    def test_entries_keep_the_upstream_layout(self):
+        """A waiting entry (WaitEntry) is [plen, arrival, new, prompt, request] - STRATA_COALESCE_PREFILL reads e[3]
+        and e[4] - with STRATA_ADMIT_BY_NEW's and STRATA_YIELD_SHORT's fields named beside it; compared by identity."""
+        p = list(range(40))
+        with mock.patch.object(server, "YIELD_SHORT", 0):
+            self.assertTrue(self.e.ctl.acquire(timeout=1))
+            self.take("a", 30, new=True, prompt=p, total=40, ids=p)
+            self.until(lambda: self.e.waiting == 1)
+            with self.e.slot_cv:
+                w = self.e.wait_lens[0]
+                self.assertEqual((len(w), w[0], w[2], w[3]), (5, 30, True, p))
+                self.assertIs(w[4], self.cancels[-1])
+                self.assertEqual((w.plen, w.new, w.total), (30, True, 40))
+                self.assertIsNone(w.ids)                      # (kept only with STRATA_YIELD_SHORT)
+                self.assertNotIn(server.WaitEntry(30, w[1], True, p, self.cancels[-1]), self.e.wait_lens)
+            self.e.ctl.release()
+            self.until(lambda: self.order == ["a"])
+
+    def test_unset_switches_leave_the_order_alone(self):
+        """STRATA_ADMIT_BY_NEW, STRATA_YIELD_SHORT and STRATA_YIELDS_MAX unset: the order and the #656 give-way as
+        before, also beside an engine that says read_yield=1."""
+        self.assertEqual(server.admit_env({}), (0, False, 30.0, 65536))
+        if "STRATA_YIELDS_MAX" not in __import__("os").environ:
+            self.assertEqual(StrataEngine.YIELDS_MAX, 2)
+        self.e.info = {"read_yield": 1, "yield_row": 4}
+        with mock.patch.object(server, "YIELD_SHORT", 0):
+            self.assertEqual(self.e._yield_row(), 0)
+            with self.e.slot_cv:
+                self.e.wait_lens.append(server.WaitEntry(400, time.monotonic(), True))
+            self.assertTrue(self.e._shorter_waiting(800, list(range(800))))      # under half: gives way
+            self.assertFalse(self.e._shorter_waiting(799, list(range(799))))
+            with self.e.slot_cv:
+                self.e.wait_lens.clear()
+            self.take("paused", 100000, after_epoch=self.e.ctl_epoch)        # alone in line: it goes on
+            self.until(lambda: self.order == ["paused"])
+
+    def test_a_paused_read_lets_every_short_one_go_first(self):
+        """STRATA_YIELD_SHORT with an engine that says read_yield=1: a read that gave way (after_epoch) takes the lines
+        back only once no short request waits - not as soon as the first one had them."""
+        self.e.info = {"read_yield": 1, "yield_row": 4}
+        with mock.patch.object(server, "YIELD_SHORT", 2048), mock.patch.object(server, "ADMIT_MAX_WAIT_S", 60.0):
+            self.assertTrue(self.e.ctl.acquire(timeout=1))
+            self.take("paused", 100000, after_epoch=self.e.ctl_epoch)
+            self.until(lambda: self.e.waiting == 1)
+            self.take("short1", 300, new=True)
+            self.take("short2", 500, new=True)
+            self.until(lambda: self.e.waiting == 3)
+            self.e.ctl.release()
+            self.until(lambda: len(self.order) == 3, s=15.0)
+        self.assertEqual(sorted(self.order[:2]), ["short1", "short2"])
+        self.assertEqual(self.order[2], "paused")
+
 
 if __name__ == "__main__":
     unittest.main()
