@@ -12404,6 +12404,11 @@ int main(int argc, char** argv) {
                     tier.reset();
                 } else {
                     conversations.set_evict_sink([&tier](strata::core::SavedConversation&& image, bool spill) {
+                        if (spill) {   // the writer reads the image's bytes on its own thread: the background copies
+                                       // (STRATA_CKPT_ASYNC, STRATA_PARK_ASYNC) land first, as before a SAVE
+                            strata::core::conversation_checkpoint_join(nullptr);
+                            strata::core::conversation_park_join();
+                        }
                         tier->evicted(std::move(image), spill);
                     });
                 }
