@@ -1318,6 +1318,14 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     if (stream == nullptr) cudaDeviceSynchronize();
 }
 
+bool sample_tokens_reserve(int n_vocab, void* stream) {
+    if (stream_capturing(stream)) return false;
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (sampled_path() == SampledPath::Split && n_vocab > 0 && n_blocks <= kSplitMaxBlocks)
+        (void) split_scratch(stream, (size_t) 16 * n_blocks * kSelMax);   // sample_tokens' size for <= 16 rows
+    return true;
+}
+
 namespace {
 int coupled_blocks(int nv) { return (nv + kSplitBlockSpan - 1) / kSplitBlockSpan; }
 int coupled_kpart(int nv) { return nv < kSelMax ? nv : kSelMax; }

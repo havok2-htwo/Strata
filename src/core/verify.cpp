@@ -289,6 +289,8 @@ inline float g_route_prior() {
     static const float lambda = strata::route_prior_resolve(env_s, false, false, 0.0);
     return lambda;
 }
+// STRATA_EARLY_SAMPLE=1: the last stage's sampled rows are enqueued in batch_launch (see early_sample_)
+inline bool g_early_sample() { static const bool on = [] { const char* v = std::getenv("STRATA_EARLY_SAMPLE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
@@ -4036,6 +4038,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_tail_.assign(slots.size(), {});
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
+    // STRATA_EARLY_SAMPLE: sample_tokens must not reach cudaMalloc in batch_launch, with the window in flight (a
+    // malloc that synchronises would wait on a graph that waits on this thread's doorbells)
+    if (g_early_sample() && last_stage()) {
+        early_sample_ = strata::kernels::sample_tokens_reserve((int) n_vocab_, cs_);
+        std::fprintf(stderr, "strata verify: STRATA_EARLY_SAMPLE=1: %s\n",
+                     early_sample_ ? "sampled rows without penalties or logit bias are drawn right behind the window"
+                                   : "off (the stream is being captured)");
+    }
     return true;
 }
 
@@ -4697,6 +4707,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     *(volatile uint32_t*) h_flagB_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = S;
+    b_early_ = 0;   // (batch_launch sets it after this)
     for (int t = 0; t < S; ++t) last_rows_[t] = rows[t];
     row_base_ = hbase;   // the graphs' key (and nothing else) reads it until the next stage_batch
     last_batch_ = true;
@@ -4952,6 +4963,17 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     return 1;
 }
 
+// STRATA_EARLY_SAMPLE: slot_row_draw's draw for a row that stages nothing (no penalty history) and reads no logit bias
+// (one device buffer per slot that set_slot_logit_bias may rewrite while the window runs)
+bool Verifier::early_row_draw(int t, strata::kernels::SamplerParams& sp) const {
+    sp = slot_sp_[(size_t) last_rows_[t]];
+    const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+    if (sp.greedy || sp.temperature <= 0.0f || pen || sp.logit_bias != nullptr) return false;
+    sp.counter = (uint64_t) last_pos_b_[t];   // as slot_row_draw: Philox(seed, position)
+    sp.penalty_last_n = 0;
+    return true;
+}
+
 bool Verifier::sample_rows(int S, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     (void) S;
@@ -4967,6 +4989,8 @@ bool Verifier::sample_rows(int S, std::string& err) {
         const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
         if (r < 0) return false;
         if (r == 0) continue;
+        if ((b_early_ >> t & 1u) && hist == nullptr && strata::kernels::same_sampling(sp, b_early_sp_[t]))
+            continue;   // drawn in batch_launch (STRATA_EARLY_SAMPLE)
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
         any = true;
     }
@@ -4986,6 +5010,16 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
         le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    b_early_ = 0;
+    if (early_sample_ && last_stage())   // STRATA_EARLY_SAMPLE: sample_rows' draws, in its order behind the window and its commit
+        for (int t = 0; t < S; ++t) {
+            strata::kernels::SamplerParams sp;
+            if (!early_row_draw(t, sp)) continue;   // greedy, penalties or a logit bias: batch_poll as before
+            strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, nullptr, 0,
+                                           sp, m_out_ + t, cs_);
+            b_early_ |= 1u << t;
+            b_early_sp_[t] = sp;
+        }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
         for (int t = 0; t < S; ++t) {

@@ -494,6 +494,15 @@ private:
     size_t slot_hist_cap_ = 0;
     bool sample_rows(int S, std::string& err);
     int slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows, std::string& err);   ///< the sampled slots' rows of the last batch window
+    /// row t's draw when batch_launch may enqueue it (a sampled slot without penalties or logit bias: slot_row_draw's
+    /// `sp` for it, nothing staged), or false: sample_rows draws or keeps that row as before
+    bool early_row_draw(int t, strata::kernels::SamplerParams& sp) const;
+    // STRATA_EARLY_SAMPLE=1 (the last stage): batch_launch enqueues sample_rows' draws right behind the window, so
+    // batch_poll finds them done and launches nothing.  A row whose draw batch_poll would make differently (its
+    // slot's sampling set meanwhile) is drawn again there, over the same logits.
+    bool early_sample_ = false;                       ///< on here (init_slots reserved the sampler's scratch)
+    uint32_t b_early_ = 0;                            ///< the window's rows drawn so (bit t)
+    strata::kernels::SamplerParams b_early_sp_[strata::kernels::kWindowMaxT];   ///< ... and their draws
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
