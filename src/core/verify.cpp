@@ -1257,7 +1257,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     bool prio = false;   // set_stream_priority_high (STRATA_PIPE_OVERLAP): the device's greatest priority, else make_stream's
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)   // (HIP: the default priority)
-    if (prio_high_ && ext_stream_ == nullptr) {
+    // STRATA_GRAPH_PRIO orders the window's own streams (side above cs / side2 above the shared expert): cs stays at
+    // its gp_mid there, already above the default priority the prompt path's streams run at
+    if (prio_high_ && ext_stream_ == nullptr && gprio)
+        std::fprintf(stderr, "strata verify: CUDA%d's window stream at STRATA_GRAPH_PRIO's priority %d (above the "
+                             "prompt read's default one)\n", device_, gp_mid);
+    if (prio_high_ && ext_stream_ == nullptr && !gprio) {
         int prio_lo = 0, prio_hi = 0;
         if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
             prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
