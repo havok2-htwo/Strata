@@ -304,7 +304,9 @@ public:
     /// --peer-device peer or stage helper (STRATA_PREFILL_HELP), no CPU pool, buffers of its own (not lent cache
     /// slots), no K/V streaming, and the PLE block batched (the per-token block writes the session's PLE scratch,
     /// which the stage-0 windows use too).  False with `why`.
-    bool overlap_safe(std::string& why) const;
+    /// `kv_stream_ok` (STRATA_PIPE_OVERLAP_KVS=1): a streamed K/V (--kv-resident) is accepted where this path stages it
+    /// in a staging pool and identity table of its own (not lent; the default: refused as before).
+    bool overlap_safe(std::string& why, bool kv_stream_ok = false) const;
     /// The first CUDA error a later stage's thread had after one of its chunks since the last `run` (0: none).  A
     /// stage's chunks run on threads of their own, which take their error state with them; only a sticky fault
     /// (an illegal address, a trap) outlives the error paths, which read and clear the error they report.

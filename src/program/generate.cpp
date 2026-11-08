@@ -98,6 +98,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
+#include "strata/program/overlap_kvs.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
@@ -354,6 +355,16 @@ constexpr bool kPipeOverlapBuild = false;
 bool pipe_overlap_env() {
     static const bool on = kPipeOverlapBuild && [] {
         const char* v = std::getenv("STRATA_PIPE_OVERLAP");
+        return v && v[0] != '0';
+    }();
+    return on;
+}
+// STRATA_PIPE_OVERLAP_KVS=1 (read once; off by default; only with STRATA_PIPE_OVERLAP=1): the overlapped read also
+// with a streamed K/V cache (--kv-resident).  The read writes the main sessions' streamed states and its own staging
+// pool, the windows the slots' states: see overlap_kvs.hpp
+bool pipe_overlap_kvs_env() {
+    static const bool on = pipe_overlap_env() && [] {
+        const char* v = std::getenv("STRATA_PIPE_OVERLAP_KVS");
         return v && v[0] != '0';
     }();
     return on;
@@ -19115,6 +19126,60 @@ int main(int argc, char** argv) {
             // decoding?  Checked live before each segment (with nothing in flight): only where the read and the windows
             // share nothing that one writes and the other reads, so the slots' tokens and the prompt's are the ones
             // they get with the slots drained.  False with `why` (the first condition that fails).
+            // STRATA_PIPE_OVERLAP_KVS=1 with --kv-resident: the streamed part of the gate (overlap_kvs.hpp).  Every
+            // main session's QSA states (what the read writes: VRAM pages, page map, indexer rows, host copy) against
+            // the slot sessions' of the same stage (what the windows resolve, append and attend), and the main
+            // drafter's ring against the slot drafters'.  Called only with the switch on (without it the gate refuses
+            // --kv-resident as before); the prompt path's own part is Prefill::overlap_safe(why, true).
+            auto overlap_kvs_check = [&](std::string& why) -> bool {
+                using strata::program::KvSpan;
+                using strata::program::kv_span;
+                const strata::kernels::QsaShapes qs = strata::core::qsa_shapes(g);
+                auto spans_of = [&](const strata::core::QsaState& st, bool sized, std::vector<KvSpan>& out) {
+                    const uint64_t bb = sized ? strata::kernels::kv_block_bytes(qs, strata::core::qsa_kv_format(st)) : 0;
+                    const void* pool = st.k_q != nullptr ? (const void*) st.k_q
+                                     : st.k_q4 != nullptr ? (const void*) st.k_q4 : (const void*) st.k_pool;
+                    const void* host = st.host.k_q != nullptr ? (const void*) st.host.k_q
+                                     : st.host.k_q4 != nullptr ? (const void*) st.host.k_q4 : (const void*) st.host.k_pool;
+                    out.push_back(kv_span(pool, (uint64_t) st.n_slots * bb));
+                    out.push_back(kv_span(host, (uint64_t) st.n_pages * bb));
+                    for (const void* p : {(const void*) st.page_table, (const void*) st.map.ctl, (const void*) st.map.slot_block,
+                                          (const void*) st.idx_pooled, (const void*) st.idx_tail, (const void*) st.step})
+                        out.push_back(kv_span(p, 0));
+                };
+                bool disjoint = true;
+                for (int k = 0; k < n_pipe && disjoint && k < (int) bslot_ss.size(); ++k) {
+                    const strata::core::SessionState& main_k = k == 0 ? ss : stages[(size_t) k - 1]->ss;
+                    std::vector<KvSpan> a, b;
+                    for (int64_t j = 0; j < main_k.qsa_alloc; ++j)
+                        spans_of(main_k.qsa_states[main_k.qsa_ord0 + j], true, a);
+                    for (const auto& u : bslot_ss[(size_t) k])
+                        for (int64_t j = 0; j < u->qsa_alloc; ++j) spans_of(u->qsa_states[u->qsa_ord0 + j], true, b);
+                    disjoint = strata::program::kv_spans_disjoint(a, b);
+                }
+                if (disjoint && !slot_mtp.empty()) {   // the drafter's own geometry: its buffers as points only
+                    std::vector<KvSpan> a, b;
+                    spans_of(mtp.kv_state(), false, a);
+                    for (const auto& d : slot_mtp) spans_of(d->kv_state(), false, b);
+                    disjoint = strata::program::kv_spans_disjoint(a, b);
+                }
+                return strata::program::overlap_kvs_allows(pipe_overlap_env(), pipe_overlap_kvs_env(), o.kv_resident > 0,
+                                                           disjoint, why);
+            };
+            // STRATA_PIPE_OVERLAP_KVS=1 with --kv-resident, once (the first read that is prepared to overlap): each
+            // stage card's free VRAM before and after overlap_prepare's captures, which stay allocated after the read
+            auto overlap_kvs_vram = [&](std::vector<size_t>& out) {
+                out.assign((size_t) n_pipe, 0);
+                int cur = 0;
+                if (cudaGetDevice(&cur) != cudaSuccess) { (void) cudaGetLastError(); return; }
+                for (int k = 0; k < n_pipe; ++k) {
+                    size_t fr = 0, tot = 0;
+                    if (cudaSetDevice(stage_verifier(k).device()) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess)
+                        out[(size_t) k] = fr;
+                    else (void) cudaGetLastError();
+                }
+                (void) cudaSetDevice(cur);
+            };
             auto overlap_gate = [&](int64_t a0, int64_t b0, std::string& why) -> bool {
                 if (admit_slot < 0) { why = "not a batch admission (a request beside the slots)"; return false; }
                 if (pipe_inflight()) { why = "slot groups in flight"; return false; }
@@ -19142,7 +19207,8 @@ int main(int argc, char** argv) {
                         return false;
                     }
                 // what the read would share with the windows, or change under them
-                if (o.kv_resident > 0) { why = "K/V streaming (--kv-resident)"; return false; }
+                if (o.kv_resident > 0 && !pipe_overlap_kvs_env()) { why = "K/V streaming (--kv-resident)"; return false; }
+                if (o.kv_resident > 0 && !overlap_kvs_check(why)) return false;   // STRATA_PIPE_OVERLAP_KVS=1
                 if (!req_imgs.empty()) { why = "a picture in the prompt"; return false; }
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a0; i < b0; ++i)
@@ -19172,7 +19238,7 @@ int main(int argc, char** argv) {
                     why = "the prompt path's first stage is not on stage 1's card";
                     return false;
                 }
-                return sp.overlap_safe(why);
+                return o.kv_resident > 0 ? sp.overlap_safe(why, true) : sp.overlap_safe(why);
             };
             // ... and with the gate passed (T_main, nothing in flight): what a read beside the windows may not do itself.
             // Each stage captures the full-width layout of every group it lacks and, of each active group, every
@@ -19184,6 +19250,10 @@ int main(int argc, char** argv) {
             auto overlap_prepare = [&](std::string& why) -> bool {
                 const auto t0 = Clock::now();
                 int captured = 0;
+                static std::atomic<bool> kvs_told{false};
+                const bool kvs_tell = o.kv_resident > 0 && !kvs_told.load();   // only with STRATA_PIPE_OVERLAP_KVS=1
+                std::vector<size_t> kvs_free0;
+                if (kvs_tell) overlap_kvs_vram(kvs_free0);
                 std::vector<int> ov_narrow(pg.size(), 0);   // each group's own width now (the widest it may shrink to)
                 for (int gi = 0; gi < (int) pg.size(); ++gi)
                     for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) ov_narrow[(size_t) gi] = t + 1;
@@ -19210,6 +19280,18 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: overlapped read: captured %d group layout%s in %.1f ms\n",
                                  captured, captured == 1 ? "" : "s",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                if (kvs_tell && !kvs_told.exchange(true)) {
+                    std::vector<size_t> kvs_free1;
+                    overlap_kvs_vram(kvs_free1);
+                    std::string cards;
+                    for (int k = 0; k < n_pipe; ++k)
+                        cards += " CUDA" + std::to_string(stage_verifier(k).device()) + " " +
+                                 std::to_string(kvs_free0[(size_t) k] >> 20) + "->" +
+                                 std::to_string(kvs_free1[(size_t) k] >> 20) + " MiB";
+                    std::fprintf(stderr, "strata generate: STRATA_PIPE_OVERLAP_KVS=1: first overlapped read with a streamed "
+                                         "K/V cache (--kv-resident %lld) prepared; free VRAM before->after:%s\n",
+                                 (long long) o.kv_resident, cards.c_str());
+                }
                 return true;
             };
             // ... and the read itself, gate passed and prepared: [a0, b0) is read by sp.run - the same run over the same

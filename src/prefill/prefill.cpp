@@ -3316,7 +3316,7 @@ bool Prefill::ple_batched_() const {
 
 int Prefill::device() const { return impl_->device; }
 
-bool Prefill::overlap_safe(std::string& why) const {
+bool Prefill::overlap_safe(std::string& why, bool kv_stream_ok) const {
     for (const Prefill* p = this; p != nullptr; p = p->next_) {
         const Impl& m = *p->impl_;
         const std::string dev = "CUDA" + std::to_string(m.device) + "'s prompt path";
@@ -3326,8 +3326,23 @@ bool Prefill::overlap_safe(std::string& why) const {
         if (p->cpu_pool_ != nullptr) { why = dev + " has the CPU expert pool"; return false; }
         if (m.borrowed) { why = dev + " reads in lent expert cache slots"; return false; }
         if (m.ss->qsa_states != nullptr && m.ss->qsa_states[m.ss->qsa_primary()].kv_mode == 1) {
-            why = dev + " streams the K/V (--kv-resident)";
+            if (!kv_stream_ok) {
+                why = dev + " streams the K/V (--kv-resident)";
+                return false;
+            }
+            // STRATA_PIPE_OVERLAP_KVS=1: the read stages each layer's K/V [0, p0) from the main session's host copy
+            // into a staging pool of its own (take_stage from this path's own buffers: m.borrowed is refused above),
+            // on this path's streams, and appends to that host copy and pool.  The windows resolve, append and attend
+            // in the slot sessions' states only, so the read shares nothing with them (HIP: overlap is not built)
+#if defined(STRATA_USE_HIP)
+            why = dev + " streams the K/V (--kv-resident; not on HIP: the overlapped read is not built)";
             return false;
+#else
+            if (!m.stage.present() || m.ident_table == nullptr) {
+                why = dev + " streams the K/V (--kv-resident) without a staging pool of its own";
+                return false;
+            }
+#endif
         }
         if (p->ple_on_() && !p->ple_batched_()) {
             why = dev + " runs the PLE block token by token (STRATA_PLE_BATCH=0, or no native postops or key)";
