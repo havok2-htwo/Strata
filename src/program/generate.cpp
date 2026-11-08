@@ -14502,9 +14502,21 @@ int main(int argc, char** argv) {
         const bool serial_windows = !pipe && !piped_groups;
         const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1);
         drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0);
-        if (piped_groups && tier_lags && adapt_evict_sync()) {
+        // STRATA_SOLO_PIPELINE: `pipe` is on beside --batch, but the even (main) verifiers still run the serial and the
+        // batch windows unpublished (set_pl_mode), which the hook above no longer reaches - one slot group: they publish
+        // every activation too, where the serial windows would have taken the hook (said once)
+        const bool solo_pl_publish = solo_pl && pipe && !piped_groups &&
+                                     ((tier_lags && adapt_evict_sync()) || drive.d.fetch_admit > 0);
+        if ((piped_groups && tier_lags && adapt_evict_sync()) || solo_pl_publish) {
             ver.set_always_publish(true);
             for (auto& st : stages) st->ver.set_always_publish(true);
+            if (solo_pl_publish)
+                std::fprintf(stderr, "strata serve: STRATA_SOLO_PIPELINE: with the adaptive tier lagging (STRATA_ADAPT_NOWAIT / "
+                                     "STRATA_ADAPT_LAG) or STRATA_ADAPT_FETCH, the main verifiers' serial and batch windows "
+                                     "publish every activation\n");
+            // STRATA_SOLO_PIPELINE: set_pl_mode leaves an always-publishing verifier on its normal graphs, which the boot
+            // capture (STRATA_SPEC_LANES) recorded into exec_pl_ - the first pipelined request captures them again
+            if (solo_pl) pl_prepared = false;
         }
         const bool res_checking = std::getenv("STRATA_ADAPT_CHECKRES") != nullptr && serial_windows;
         std::vector<int32_t> res_back;
