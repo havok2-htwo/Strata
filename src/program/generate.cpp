@@ -6184,6 +6184,9 @@ int main(int argc, char** argv) {
                         : solo_pl_asked && (o.batch_mtp || [] { const char* v = std::getenv("STRATA_BATCH_MTP");
                                                                 return v != nullptr && v[0] != '\0' && v[0] != '0'; }())
                             ? "STRATA_SOLO_PIPELINE: not with --batch-mtp"
+                        // (v0.2.12's DFlash2 slot drafts turn --batch-mtp on later, batch_df2_wanted; as the lanes refuse it)
+                        : solo_pl_asked && o.draft == "dflash2"
+                            ? "STRATA_SOLO_PIPELINE: not with DFlash2 (--draft dflash2 / auto: its slot drafts are --batch-mtp's)"
                         : o.peer_device >= 1 ? "not with --peer-device"
                         : helpers ? "not with the helper caches (--expert-cache-device1..3, --remote-expert-opt)"
                         : nullptr;
