@@ -98,6 +98,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
+#include "strata/program/read_yield.hpp"
 #include "strata/program/overlap_kvs.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -407,6 +408,23 @@ bool pipe_byield_nodrain_env() {
         return v && v[0] != '0';
     }();
     return on;
+}
+// STRATA_READ_YIELD=1 (read once; off by default): a batch prompt read gives way at a chunk boundary when the server
+// sends BYIELD <slot> (#656's preemption) on every read path - the overlapped read beside the pipelined groups, the
+// pipelined read in one run and upstream's STRATA_PIPED_CONCURRENT read included, which drop it or take it their own
+// way without the switch - into a slot no pad row writes (the top row of a group: read_yield.hpp), keeping the slot's
+// parked conversation, the read's checkpoint layout, --prefill-pipe plan and cuts and the lane drafter's cells; a
+// BYIELD it does not take is answered with YIELDNO <slot> later|final.  Off beside STRATA_PIPED_MTP (its deferred
+// commits).  Unset: as before
+bool read_yield_env() {
+    static const bool on = strata::program::read_yield::env_on(std::getenv("STRATA_READ_YIELD"));
+    return on;
+}
+// STRATA_READ_YIELD_TEST_AT=k (a test knob, with STRATA_READ_YIELD=1): a BYIELD is taken only from chunk k of the
+// segment being read on (0/unset: from its second chunk), so a test can place the stop
+int64_t read_yield_test_at_env() {
+    static const int64_t k = strata::program::read_yield::env_count(std::getenv("STRATA_READ_YIELD_TEST_AT"));
+    return k;
 }
 // STRATA_ADMIT_MERGE_FIRST=1 (read once; off by default): a batch admission reads the last prompt tokens of its last
 // windowed part (up to a window's max_t, the last prompt token included) and its first token in ONE window instead of
@@ -13848,6 +13866,11 @@ int main(int argc, char** argv) {
         // slots' windows keep the watchdog's beating meanwhile; and whether such a read runs (the test faults)
         std::atomic<int64_t> ov_read_beat{0};
         std::atomic<bool> ov_reading{false};
+        // STRATA_READ_YIELD: the slot a prompt read gives way into at its next chunk boundary that allows it (-1: none;
+        // set on the main thread once the slot is checked, read by the read's thread), and a BYIELD the overlapped
+        // read's line scan took that is not checked yet (main thread)
+        std::atomic<int> ov_yield_slot{-1};
+        int yield_asked = -1;
         auto imgs_below = [&](const std::vector<ImgKey>& all, int64_t L) {
             std::vector<ImgKey> v;
             for (const ImgKey& k : all) if (k.start < L) v.push_back(k);
@@ -15545,6 +15568,16 @@ int main(int argc, char** argv) {
                     }
                 }).detach();
         }
+        // STRATA_READ_YIELD: the server's slot choice for a read that may give way (BYIELD into slot b needs b % k == k - 1).
+        // Not beside STRATA_PIPED_MTP: its commits wait past a slot's last window, which neither copy into a slot knows
+        if (read_yield_env() && o.batch > 0) {
+            if (piped_mtp)
+                std::fprintf(stderr, "strata generate: STRATA_READ_YIELD is off beside STRATA_PIPED_MTP (its deferred commits): "
+                                     "a BYIELD is answered YIELDNO final\n");
+            else
+                std::printf("INFO read_yield=1 yield_row=%d\n",
+                            strata::program::read_yield::yield_row(piped_groups, o.batch, o.batch_groups));
+        }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
         strata::core::manifest::instance().write("ready");   // STRATA_MANIFEST (a no-op unless it is set)
@@ -15757,6 +15790,12 @@ int main(int argc, char** argv) {
             // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
             // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0)
             bool partial = false, partial_from0 = false;
+            // STRATA_READ_YIELD: the yielded read's progress, so it goes on as if it had not stopped - the next periodic
+            // checkpoint due (-1: none kept), each stage's (a layer split's parts), whether its tail checkpoint was taken,
+            // and where its first part resumed (its cuts are searched from there)
+            int64_t partial_next_check = -1, partial_resume0 = -1;
+            std::vector<int64_t> partial_part_next;
+            bool partial_tail_saved = false;
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
@@ -17464,6 +17503,11 @@ int main(int argc, char** argv) {
                                     std::printf("ERR %s\n", err.c_str());
                                     return false;
                                 }
+                                if (sl.partial && read_yield_env()) {   // (never a slot a yield took: read_yield.hpp)
+                                    std::fprintf(stderr, "strata batch: a pad row writes slot %d, which holds a read that gave "
+                                                         "way: it reads again from what else holds it\n", pick * GS + t);
+                                    sl.partial = false;
+                                }
                                 sl.cached = false;   // its pad row writes its state
                             }
                         }
@@ -18438,7 +18482,8 @@ int main(int argc, char** argv) {
             return true;
         };
         // STRATA_PIPE_OVERLAP, while a prompt is read beside the groups: a BSTOP that came meanwhile ends its slot at its
-        // next window; a BYIELD is dropped (a pipelined read never gives way, as below)
+        // next window; a BYIELD is dropped (a pipelined read never gives way, as below; STRATA_READ_YIELD: it is kept for
+        // the read, yield_take_asked)
         auto scan_ctl_lines = [&] {
             if (pipe_overlap_debug().fault == OvFault::thrown) {
                 static int scans = 0;   // STRATA_PIPE_OVERLAP_TEST_FAULT=throw: the scan throws mid-read, once
@@ -18451,6 +18496,7 @@ int main(int argc, char** argv) {
                     if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                     it = in_lines.erase(it);
                 } else if (it->rfind("BYIELD", 0) == 0) {
+                    if (read_yield_env()) yield_asked = std::atoi(it->c_str() + 6);   // (checked by the read: yield_arm)
                     it = in_lines.erase(it);
                 } else {
                     ++it;
@@ -18918,6 +18964,9 @@ int main(int argc, char** argv) {
             bool req_min_p_set = false;
             double req_pipe = -1.0;   // --prefill-pipe for this request (setup's calibration of a layer split)
             int req_aux_cpus = -1;   // aux_cpus=0|1: --aux-cpus for this request (-1 = the start-up value)
+            // yslot=B (STRATA_READ_YIELD, a server with STRATA_YIELD_SHORT): slot B holds this request's read that gave
+            // way (a slot the server reserved for the pause); absent = the admission's own slot, if it holds one
+            int req_yslot = -1;
             // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash),
             // in prompt order.  With them the conversation cache matches a picture by its key and grid, not by its
             // embedding floats, so a picture encoded again with other bits still matches.  Absent: the embeddings' hash.
@@ -18967,6 +19016,7 @@ int main(int argc, char** argv) {
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
+                    else if (key == "yslot") req_yslot = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -19362,6 +19412,14 @@ int main(int argc, char** argv) {
             // where it goes on; read_part reads the rest of that segment in its chunks
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
+            // STRATA_READ_YIELD: the yielded read this request goes on with - its checkpoint progress and the resume its
+            // cuts are searched from (BSlot::partial_*); on: it was taken over from the slot
+            struct YieldCarry {
+                bool on = false;
+                int64_t next_check = -1, resume0 = -1;
+                std::vector<int64_t> part_next;
+                bool tail_saved = false;
+            } ycarry;
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
             // STRATA_SLOT_CHAIN_REUSE: slot_ck is one of the slot's chain (sl.chain), not of its own checkpoints
             namespace sch = strata::program::slot_chain;
@@ -19393,6 +19451,25 @@ int main(int argc, char** argv) {
                         slot_ck_chain = pk.kind == sch::Source::chain;
                     }
                 }
+            // STRATA_READ_YIELD: a read that gave way goes on from the slot that holds it (read_yield::pin_slot), never
+            // from another source - a main-session checkpoint at exactly q, a sibling's longer checkpoint or chain
+            // checkpoint (STRATA_SLOT_CHAIN_REUSE), an active slot's (STRATA_SLOT_CKPT_MOVE), the RAM cache (taken or
+            // borrowed) or the SSD tier would read the rest without the read's checkpoint progress and cut origin
+            int yield_pin = -1;
+            if (read_yield_env() && o.prompt_cache > 0 && req_imgs.empty()) {
+                yield_pin = strata::program::read_yield::pin_slot(bs, req_yslot, admit_slot, n, [&](const BSlot& sl) {
+                    return sl.cvec == want_cvec && !sl.tainted && starts_with(sl.ids, {});
+                });
+                if (yield_pin >= 0) {
+                    slot_source = yield_pin;
+                    slot_tokens = (int64_t) bs[(size_t) yield_pin].ids.size();
+                    slot_ck = nullptr;
+                    slot_ck_chain = false;
+                } else if (req_yslot >= 0) {
+                    std::fprintf(stderr, "strata batch: yslot=%d holds no read of this prompt that gave way; the usual "
+                                         "source search\n", req_yslot);
+                }
+            }
             // #2228: a checkpoint or the live state whose TOKENS this prompt starts with, deeper than what is reused, but
             // whose pictures differ (a picture is its grid and the hash of its embeddings: an image encoded again with
             // other bits - another encoder start, a CPU encoder that is not bit-reproducible - no longer matches).  The
@@ -19433,7 +19510,7 @@ int main(int argc, char** argv) {
             // STRATA_CONV_TIER_MIN_GAIN more of this prompt than the RAM cache, a slot or the live session.  It is
             // read and validated whole before anything is parked or written; any failure reads the prompt instead
             bool from_tier = false;
-            if (tier && o.prompt_cache > 0) {
+            if (tier && o.prompt_cache > 0 && yield_pin < 0) {
                 const auto tm = tier->best(ids, req_imgs, want_cvec);
                 if (tm.tokens > std::max({resume, slot_tokens, parked.tokens}) + tier_min_gain) {
                     std::string why;
@@ -19484,14 +19561,14 @@ int main(int argc, char** argv) {
             // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
             // (a layer split restores whole stage images only, so it borrows only as below; a batch slot that holds a longer
             // start of this prompt wins as before; an image read back from the disk tier is restored whole)
-            bool borrow = !from_tier && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
+            bool borrow = !from_tier && yield_pin < 0 && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked, park_borrow_env());
             // STRATA_PARK_BORROW on a layer split: decided before take() (the rule reads the entry); the entry is taken
             // as without it, so the outgoing park below counts it as held and can neither evict nor supersede it, and
             // restored whole - only what happens after the restore differs (put back, below)
-            bool borrow_whole = !from_tier && !stages.empty() && park_borrow_env() &&
+            bool borrow_whole = !from_tier && yield_pin < 0 && !stages.empty() && park_borrow_env() &&
                                 parked.tokens > std::max(resume, slot_tokens) && conversations.borrows(parked, true);
-            if (!from_tier && parked.tokens > std::max(resume, slot_tokens) && !borrow)
+            if (!from_tier && yield_pin < 0 && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
@@ -19669,13 +19746,24 @@ int main(int argc, char** argv) {
                     checks.clear();   // the main session's checkpoints were of the conversation it held before
                     // a read that gave way, the same request again (into its own slot): on with it - its segments and
                     // checkpoints as if it had not stopped
-                    if (slot_ck == nullptr && bs[(size_t) slot_source].partial && admit_slot == slot_source) {
+                    // (STRATA_READ_YIELD: also the slot the read waits in, yslot=; its checkpoints move: move_cks)
+                    const bool was_partial = bs[(size_t) slot_source].partial;   // (STRATA_READ_YIELD: giveback_plan)
+                    if (slot_ck == nullptr && bs[(size_t) slot_source].partial &&
+                        (admit_slot == slot_source || slot_source == yield_pin)) {
                         resumed_from0 = bs[(size_t) slot_source].partial_from0;
                         resume_plan = bs[(size_t) slot_source].partial_plan;
                         resume_plan_at = slot_tokens;
                         resume_plan_end = resume_plan.to;
                         bs[(size_t) slot_source].partial = false;
                         bs[(size_t) slot_source].partial_plan = {};
+                        const BSlot& ps = bs[(size_t) slot_source];
+                        if (read_yield_env() && ps.partial_next_check >= 0 && (int64_t) ps.ids.size() == slot_tokens) {
+                            ycarry.on = true;
+                            ycarry.next_check = ps.partial_next_check;
+                            ycarry.resume0 = ps.partial_resume0;
+                            ycarry.part_next = ps.partial_part_next;
+                            ycarry.tail_saved = ps.partial_tail_saved;
+                        }
                     }
                     // the slot's checkpoints come along (the one continued from, and any shorter one: prefixes of what
                     // was copied back, their K/V cells with it), so the chain keeps its branch points and the parked
@@ -19689,9 +19777,13 @@ int main(int argc, char** argv) {
                     const sch::GiveBack gb = sch::giveback_plan(
                         slot_park_on, slot_ck_chain ? sch::Source::chain : slot_ck != nullptr ? sch::Source::own
                                                                                             : sch::Source::end,
-                        giveback_checks_env(), bs[(size_t) slot_source].partial, admit_slot == slot_source);
+                        giveback_checks_env(), bs[(size_t) slot_source].partial || (read_yield_env() && was_partial),
+                        admit_slot == slot_source);
+                    // (STRATA_READ_YIELD: the checkpoints of the read the pin goes on with move - no second copy stays in
+                    // the slot)
                     const bool move_cks =
-                        !slot_ck_chain && ((slot_ckpt_move_env() && admit_slot == slot_source) || gb.hand_move);
+                        !slot_ck_chain && ((slot_ckpt_move_env() && admit_slot == slot_source) || gb.hand_move ||
+                                           (read_yield_env() && yield_pin >= 0 && slot_source == yield_pin));
                     const int64_t ck_len = slot_ck != nullptr ? (int64_t) slot_ck->ids.size() : -1;
                     std::vector<ConvCheckpoint>& sc = bs[(size_t) slot_source].checks;
                     // a shorter checkpoint comes along only when it is a prefix of the tokens copied back (text only):
@@ -20108,6 +20200,15 @@ int main(int argc, char** argv) {
                 part_at.clear();
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
+            // STRATA_READ_YIELD: a yielded read goes on with the checkpoint positions it had (from resume + every they
+            // would move: the periodic checkpoints after the stop would land elsewhere than without it)
+            if (ycarry.on && reread_to <= 0 && req_ckpt) {
+                pp_next_check = ycarry.next_check;
+                pp_tail_saved = ycarry.tail_saved;
+                std::lock_guard<std::mutex> lk(part_mu);
+                if (ycarry.part_next.size() == part_next.size()) part_next = ycarry.part_next;
+                else std::fill(part_next.begin(), part_next.end(), pp_next_check);
+            }
             std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
             strata::core::progress_at("reading the prompt, from token", read_from);
             std::fflush(stdout);
@@ -20521,6 +20622,174 @@ int main(int argc, char** argv) {
             double il_ms = 0;
             int64_t yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
             int yielded_slot = -1;
+            // STRATA_READ_YIELD (read_yield.hpp): no yield is armed when a request starts.  yield_resume0: where this
+            // request's cuts are searched from (set with the cuts below; a yielded read takes it along); yield_cont_at: a
+            // yield whose copy into the slot failed - the read goes on from there (read_part).  Upstream's give_way (in
+            // read_part) is the same idea without the switch: with it, every read path goes through park_yield instead
+            ov_yield_slot.store(-1);
+            yield_asked = -1;
+            int64_t yield_resume0 = -1, yield_cont_at = -1;
+            const int yield_k = strata::program::read_yield::yield_row(piped, o.batch, o.batch_groups);
+            // `YIELDNO <slot> later|final`: later - the server may ask again (its STRATA_YIELD_RETRY_S); final - nothing
+            // changes for this request (a picture, no prompt cache, a loan, STRATA_CKPT_REREAD): it does not ask again
+            auto yield_no = [&](int ys, const std::string& why, bool final_no = false) {
+                std::fprintf(stderr, "strata batch: BYIELD %d not taken: %s\n", ys, why.c_str());
+                std::printf("YIELDNO %d %s\n", ys, final_no ? "final" : "later");
+                std::fflush(stdout);
+            };
+            auto yield_lent = [&] {   // the prompt path's parts lend cache slots this segment: no yield (the loan)
+                for (const PfPart& p : pf_parts)
+                    if (p.first >= 0) return true;
+                return false;
+            };
+            // a BYIELD for slot ys, on the main thread (the read's thread never reads `bs`): armed when this read may
+            // wait in ys - not decoding, not holding another read that gave way, a slot the server reserved for the
+            // pause (this admission's own, or a free one: the request then decodes in its admission's slot, yslot= on
+            // the resumed BGEN), text only, and a slot no pad row writes meanwhile; the position is the read's own
+            // check (the hook, at each chunk boundary).  Pictures never give way (S2: nor does the server ask for them).
+            // Never beside STRATA_PIPED_MTP (commits deferred past a slot's last window), STRATA_KVA (its floor counts
+            // chunks from the run's first position: a read in two runs would approximate otherwise) or the elastic K/V
+            auto yield_arm = [&](int ys) {
+                std::string why;
+                bool final_no = true;
+                if (ys < 0 || ys >= (int) bs.size()) why = "no such slot";
+                else if (!req_imgs.empty()) why = "a picture in the prompt";
+                else if (o.prompt_cache <= 0) why = "no prompt cache";
+                else if (piped_mtp) why = "STRATA_PIPED_MTP";
+                else if (strata::prefill::kva_config().on) why = "STRATA_KVA is on";
+                else if (kvg.on) why = "the elastic K/V";
+                else if (!strata::program::read_yield::slot_pad_safe(ys, yield_k))
+                    why = "a pad row could write the slot (only the top row of a group, slot % " + std::to_string(yield_k) +
+                          " == " + std::to_string(yield_k - 1) + ", keeps a read)";
+                else if (reread_to > 0) why = "STRATA_CKPT_REREAD";
+                else if (yield_lent()) why = "the prompt chunk follows a loan of cache slots";
+                else if (bs[(size_t) ys].active) { why = "the slot is decoding"; final_no = false; }
+                else if (ys != admit_slot && bs[(size_t) ys].partial) {
+                    why = "the slot holds another read that gave way";
+                    final_no = false;
+                }
+                if (!why.empty()) {
+                    yield_no(ys, why, final_no);
+                    return;
+                }
+                ov_yield_slot.store(ys);
+                if (trace) std::fprintf(stderr, "strata trace: BYIELD %d armed\n", ys);
+            };
+            auto yield_take_asked = [&] {   // what the overlapped read's line scan took (scan_ctl_lines)
+                if (yield_asked < 0) return;
+                const int y = yield_asked;
+                yield_asked = -1;
+                if (ov_yield_slot.load() < 0) yield_arm(y);
+            };
+            // the hook of a read of [a0, b0) (Prefill::should_yield): an armed yield, at a chunk boundary that keeps the
+            // rest's chunks (read_yield::pos_ok; a --prefill-pipe plan's chunk when the segment has one, as upstream's
+            // give_way tests it).  Runs on the read's thread: it reads the atomic and its own copies
+            auto yield_hook = [&](int64_t a0, int64_t b0) -> std::function<bool(int64_t)> {
+                const int64_t C = seg_plan.chunk > 0 ? seg_plan.chunk : std::max<int64_t>(sp.chunk(), 1);
+                const int64_t sr = req_short_read, test_at = read_yield_test_at_env();
+                std::atomic<int>* armed = &ov_yield_slot;
+                // (a segment that lends cache slots - lend() ran after the yield was armed - never yields: disarmed)
+                const bool lent = yield_lent();
+                if (lent) {
+                    const int ys = ov_yield_slot.exchange(-1);
+                    if (ys >= 0) yield_no(ys, "the prompt chunk follows a loan of cache slots", true);
+                }
+                return [armed, a0, b0, C, sr, test_at, lent](int64_t q) {
+                    return !lent && armed->load() >= 0 && strata::program::read_yield::pos_ok(q, a0, b0, C, sr, test_at);
+                };
+            };
+            // the part [0, q) of this read into slot ys, which keeps it until the server sends the request again (the
+            // groups drained, no read running).  As #656's copy (upstream's give_way), and: the conversation the slot
+            // held goes to the cache first (as at an admission, BADM: STRATA_SLOT_PARK's image, then park_slot), the
+            // read's checkpoint progress, --prefill-pipe plan and cut origin come along (so it goes on as if it had not
+            // stopped), and a lane slot's drafter is known to hold cell q - 1 too.  false (`why`): not parked, the read
+            // goes on from q
+            auto park_yield = [&](int ys, int64_t q, std::string& why) -> bool {
+                if (ys < 0 || ys >= (int) bs.size() || bs[(size_t) ys].active ||
+                    (ys != admit_slot && bs[(size_t) ys].partial) ||
+                    !strata::program::read_yield::slot_pad_safe(ys, yield_k)) {
+                    why = "the slot is not free";
+                    return false;
+                }
+                if (yield_lent()) {
+                    why = "the prompt chunk follows a loan of cache slots";
+                    return false;
+                }
+                if (slot_park_on) {   // (slot_park_put moves the slot's checkpoints into its image; it reports in err)
+                    const std::string keep = err;
+                    const bool ok = slot_park_put(ys, bs[(size_t) ys].cached && !bs[(size_t) ys].partial);
+                    if (!ok) why = "parking the conversation the slot held failed: " + err;
+                    err = keep;
+                    if (!ok) return false;
+                }
+                park_slot(ys);   // (#2526) the conversation the slot holds, before this read overwrites it
+                std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
+                std::string ce;
+                if (!copy_to_slot(ys, pre, ce)) {
+                    bs[(size_t) ys].cached = false;   // half written
+                    bs[(size_t) ys].partial = false;
+                    why = "the copy into the slot failed: " + ce;
+                    return false;
+                }
+                BSlot& sl = bs[(size_t) ys];
+                if (ckpt_pool.on())
+                    for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+                sl = BSlot{};
+                sl.ids = std::move(pre);
+                sl.cached = true;
+                sl.partial = true;
+                sl.partial_from0 = read_from == 0 || resumed_from0;
+                sl.cvec = cvec_cached;
+                if (seg_plan.chunk > 0) sl.partial_plan = seg_plan;   // the resend reads the rest in these chunks
+                for (const ConvCheckpoint& c : checks)   // the root / periodic / cut checkpoints of this read
+                    if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
+                            [](int32_t x, int64_t y) { return (int64_t) x == y; }))
+                        sl.checks.push_back(c);
+                sl.partial_next_check = pp_next_check;
+                sl.partial_resume0 = yield_resume0;
+                sl.partial_tail_saved = pp_tail_saved;
+                {
+                    std::lock_guard<std::mutex> lk(part_mu);
+                    sl.partial_part_next = part_next;
+                }
+                // (E-9 wrote the drafter's cells [0, q): the chunk before q had cur[q] as its last next token)
+                if (const int j = lane_of(ys); j >= 0 && ys == admit_slot && lane_dk[j] == q - 1) lane_dk[j] = q;
+                yielded_at = q;
+                yielded_slot = ys;
+                return true;
+            };
+            // after a read that stopped at q for the armed yield: parked (e = "yield"), or the read goes on from q
+            // (yield_cont_at, with the segment's --prefill-pipe plan handed on as resume_plan, so the run from q reads
+            // the same chunks; a CUDA fault in the copy ends the engine, #224).  Returns false either way
+            auto yield_finish = [&](int64_t q, std::string& e) -> bool {
+                const int ys = ov_yield_slot.load();
+                std::string why = "no slot armed";
+                const auto ty = Clock::now();
+                if (ys >= 0 && park_yield(ys, q, why)) {
+                    ov_yield_slot.store(-1);
+                    std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d holds it "
+                                         "(copied in %.1f ms, STRATA_READ_YIELD)\n", (long long) q, (long long) n, ys,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
+                    e = "yield";
+                    return false;
+                }
+                ov_yield_slot.store(-1);
+                if (cudaPeekAtLastError() != cudaSuccess) {
+                    batch_fatal = true;
+                    ov_cuda_fault = true;
+                    e = "the copy of a read that gave way met a CUDA fault: " + why;
+                    return false;
+                }
+                yield_no(ys, why + " (the read goes on at " + std::to_string((long long) q) + ")");
+                if (seg_plan.chunk > 0) {
+                    resume_plan = seg_plan;
+                    resume_plan_at = q;
+                    resume_plan_end = seg_plan.to;
+                }
+                yield_cont_at = q;
+                e.clear();
+                return false;
+            };
             // `BYIELD <slot>` (the server: a shorter request is waiting): at the next chunk boundary the part read so
             // far is copied into <slot> (this admission's own, or a free one the server reserved for a solo request),
             // the request ends with `YIELDED <slot> <tokens>` + DONE cancel, and the server sends it again later: it
@@ -20776,6 +21045,16 @@ int main(int argc, char** argv) {
                         end_now();
                     }
                 };
+                // STRATA_READ_YIELD: the read's hook, unset again once its thread has ended (declared before the guard,
+                // whose destructor ends the thread)
+                struct HookReset {
+                    decltype(sp)& p;
+                    ~HookReset() { p.should_yield = nullptr; }
+                } hook_reset{sp};
+                if (read_yield_env()) {
+                    yield_take_asked();
+                    sp.should_yield = yield_hook(a0, b0);
+                }
                 std::atomic<bool> done{false};
                 bool wok = false;
                 std::string we;
@@ -20859,6 +21138,7 @@ int main(int argc, char** argv) {
                     while (!done.load(std::memory_order_acquire)) {
                         if (!pump(true)) { pump_ok = false; break; }   // pump answered ERR
                         scan_ctl_lines();
+                        if (read_yield_env()) yield_take_asked();
                         const int64_t b = ov_read_beat.load(std::memory_order_relaxed);
                         if (b != beat_seen) {
                             beat_seen = b;
@@ -20947,9 +21227,10 @@ int main(int argc, char** argv) {
                     kva_floors.note(ids.data(), sp.kva_floor());
                     if (use_mtp && mtp.cell_floor_enabled()) mtp.set_cell_floor(sp.kva_floor());
                 }
+                if (read_yield_env() && sp.yielded_at() >= 0) return yield_finish(sp.yielded_at(), e);   // (the groups drained)
                 return true;
             };
-            auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
+            auto read_part_once = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
                 // the same chunks whether it is read in one run, in pieces beside decoding slots, or goes on after a
@@ -21391,7 +21672,14 @@ int main(int argc, char** argv) {
                         bool read_ok = true;
                         std::string read_err;
                         in_prompt_read = true;
-                        sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
+                        // STRATA_READ_YIELD: our hook in place of stop_at_chunk (the position rule, the top-row slot, the
+                        // checkpoint and plan carry, YIELDNO); unset again after the reader has ended (ReadEnd joins it)
+                        struct HookReset {
+                            decltype(sp)& p;
+                            ~HookReset() { p.should_yield = nullptr; }
+                        } hook_reset{sp};
+                        if (read_yield_env()) sp.should_yield = yield_hook(q0, b0);
+                        else sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
                         share_gate();   // on this thread, before the reader starts
                         std::thread reader([&] {
                             conc_thread_cpus();
@@ -21430,11 +21718,15 @@ int main(int argc, char** argv) {
                                     return done.load(std::memory_order_acquire) || in_lines.size() != seen;
                                 });
                             // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD ends the read at
-                            // its next chunk
+                            // its next chunk (STRATA_READ_YIELD: at the next one its hook allows, once yield_arm took it)
+                            int y_line = -1;
                             for (auto it = in_lines.begin(); it != in_lines.end();) {
                                 if (it->rfind("BSTOP ", 0) == 0) {
                                     const int b = std::atoi(it->c_str() + 6);
                                     if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                    it = in_lines.erase(it);
+                                } else if (read_yield_env() && it->rfind("BYIELD", 0) == 0) {
+                                    y_line = std::atoi(it->c_str() + 6);
                                     it = in_lines.erase(it);
                                 } else if (it->rfind("BYIELD ", 0) == 0 && want_yield.load() < 0) {
                                     want_yield.store(std::atoi(it->c_str() + 7), std::memory_order_release);
@@ -21444,6 +21736,10 @@ int main(int argc, char** argv) {
                                 }
                             }
                             seen = in_lines.size();
+                            if (y_line >= 0) {   // (STRATA_READ_YIELD; yield_arm answers on stdout: not under in_mu)
+                                lk.unlock();
+                                if (ov_yield_slot.load() < 0) yield_arm(y_line);
+                            }
                         }
                         reader.join();   // (a failed window leaves the read to finish: it is not stopped mid-run)
                         sp.stop_at_chunk = nullptr;
@@ -21453,7 +21749,8 @@ int main(int argc, char** argv) {
                             e = "a pipelined batch window failed";
                             return false;
                         }
-                        const int64_t q = read_ok && sp.stopped_at() >= 0 ? q0 + sp.stopped_at() : b0;
+                        const int64_t q = read_ok && sp.stopped_at() >= 0 ? q0 + sp.stopped_at()
+                                          : read_ok && read_yield_env() && sp.yielded_at() >= 0 ? sp.yielded_at() : b0;
                         const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - tc).count();
                         std::string per;
                         for (int k = 0; k < n_pipe; ++k) {
@@ -21475,6 +21772,16 @@ int main(int argc, char** argv) {
                         if (!read_ok) {
                             e = read_err;
                             return false;
+                        }
+                        if (read_yield_env()) {   // STRATA_READ_YIELD: parked, or on from q in this loop
+                            if (q < b0) {
+                                if (!yield_finish(q, e) && yield_cont_at < 0) return false;   // parked, or a CUDA fault
+                                yield_cont_at = -1;
+                                resume_plan = {};   // (yield_finish's hand-on is for read_part's re-entry, not this loop)
+                                resume_plan_at = resume_plan_end = -1;
+                            }
+                            q0 = q;
+                            continue;
                         }
                         if (q < b0 && give_way(want_yield.load(), q, e)) return false;
                         q0 = q;   // done, or the give-way was not taken there: the rest goes on the same way
@@ -21546,6 +21853,33 @@ int main(int argc, char** argv) {
                     }
                 }
                 int64_t piece = piece_now();
+                if (piece <= 0 && read_yield_env() && !(!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty())) {
+                    // STRATA_READ_YIELD: one run, which stops at a chunk boundary for an armed BYIELD.  The hook runs on
+                    // this thread (the first stage's), so it takes the BYIELD lines itself (BSTOPs stay for the loop).
+                    // Not for a run that co-reads (STRATA_COALESCE_PREFILL: layer-major, which never asks the hook)
+                    struct HookReset {
+                        decltype(sp)& p;
+                        ~HookReset() { p.should_yield = nullptr; }
+                    } hook_reset{sp};
+                    std::function<bool(int64_t)> at_pos = yield_hook(a0, b0);
+                    sp.should_yield = [&, at_pos](int64_t q) -> bool {
+                        int y = -1;
+                        {
+                            std::lock_guard<std::mutex> lk(in_mu);
+                            for (auto it = in_lines.begin(); it != in_lines.end();)
+                                if (it->rfind("BYIELD", 0) == 0) {
+                                    y = std::atoi(it->c_str() + 6);
+                                    it = in_lines.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                        }
+                        if (y >= 0 && ov_yield_slot.load() < 0) yield_arm(y);
+                        return at_pos(q);
+                    };
+                    if (!run(a0, b0)) return false;   // (run: the plan's chunks, the CPU share gate and the KVA floor)
+                    return sp.yielded_at() >= 0 ? yield_finish(sp.yielded_at(), e) : true;
+                }
                 if (piece <= 0) return run(a0, b0);
                 for (int64_t q = a0; q < b0;) {
                     const int64_t r = std::min(b0, q + piece);
@@ -21571,6 +21905,18 @@ int main(int argc, char** argv) {
                                 ++it;
                             }
                         }
+                    }
+                    // STRATA_READ_YIELD: the checks and the copy of the other paths; an armed yield is looked at every
+                    // boundary (one asked where pos_ok said no waits for the next one), not only where a line came
+                    if (read_yield_env() && (ys >= 0 || ov_yield_slot.load() >= 0)) {
+                        if (ys >= 0 && ov_yield_slot.load() < 0) yield_arm(ys);
+                        if (ov_yield_slot.load() >= 0 && yield_hook(a0, b0)(q)) {
+                            if (!yield_finish(q, e) && yield_cont_at < 0) return false;   // parked, or a CUDA fault
+                            yield_cont_at = -1;   // (not parked: on with the pieces from here)
+                            resume_plan = {};   // (yield_finish's hand-on is for read_part's re-entry, not this loop)
+                            resume_plan_at = resume_plan_end = -1;
+                        }
+                        ys = -1;
                     }
                     if (ys >= 0 && give_way(ys, q, e)) return false;
                     // (on the pipelined path a piece's end has the pipeline drained - nothing runs during a piece and
@@ -21610,6 +21956,18 @@ int main(int argc, char** argv) {
                 }
                 if (pr_on) { pr_prev_end = Clock::now(); pr_have_prev = true; }   // for the next read's lead-in
                 return true;
+            };
+            // STRATA_READ_YIELD: a yield whose copy into the slot failed goes on from where the read stopped (a chunk
+            // boundary of [a0, b0): the same chunks after it, a --prefill-pipe plan handed on by yield_finish); without
+            // the switch yield_cont_at stays -1
+            auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
+                for (;;) {
+                    yield_cont_at = -1;
+                    const bool r = read_part_once(a0, b0, e);
+                    if (r || yield_cont_at < 0) return r;
+                    a0 = yield_cont_at;
+                    e.clear();
+                }
             };
             apply_pending(true);
             const auto drain_t0 = Clock::now();
@@ -21678,15 +22036,19 @@ int main(int argc, char** argv) {
             // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
             // chat renders the same history - but not always the same header or the thinking of this reply - so that
             // checkpoint is the one it reuses.
+            // STRATA_READ_YIELD: a yielded read searches its cuts from where its first part resumed (read_yield::cut_from:
+            // the same cuts, so the same segments past the stop); otherwise cut_resume is resume
+            const int64_t cut_resume = ycarry.on ? strata::program::read_yield::cut_from(resume, ycarry.resume0) : resume;
+            yield_resume0 = cut_resume;
             int64_t turn_at = -1;
             if (o.prompt_cache > 0 && o.turn_token >= 0)
-                for (int64_t i = n - 1; i > resume; --i)
+                for (int64_t i = n - 1; i > cut_resume; --i)
                     if (ids[(size_t) i] == o.turn_token) { turn_at = i; break; }
             // #458 (opt-in): a short turn of --tail-role-token's role right before the new assistant turn (the
             // server's trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another
             // effort, or the next turn of the chat - finds the conversation without it
             if (turn_at > 0 && o.tail_role_token >= 0)
-                for (int64_t i = turn_at - 1; i > resume; --i)
+                for (int64_t i = turn_at - 1; i > cut_resume; --i)
                     if (ids[(size_t) i] == o.turn_token) {
                         if (ids[(size_t) i + 1] == o.tail_role_token) turn_at = i;
                         break;
@@ -21712,7 +22074,7 @@ int main(int argc, char** argv) {
             // Only add a snapshot; the existing token and image checks still decide reuse.  STRATA_MSG_CKPT_TAIL: on a
             // layer split too, with a longer last message, as an ordinary checkpoint (message_cut)
             const strata::program::MessageCut msg_cut = strata::program::message_cut(
-                ids, resume, turn_at, o.turn_token, o.prompt_cache > 0, message_checkpoint, multi_gpu, msg_ckpt_tail_env());
+                ids, cut_resume, turn_at, o.turn_token, o.prompt_cache > 0, message_checkpoint, multi_gpu, msg_ckpt_tail_env());
             const int64_t message_at = msg_cut.at;
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
@@ -21848,6 +22210,13 @@ int main(int argc, char** argv) {
             if (!refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
+            }
+            if (read_yield_env()) {   // STRATA_READ_YIELD: a BYIELD this read took but did not act on is answered
+                const int armed = ov_yield_slot.exchange(-1);
+                const int asked = yield_asked;
+                yield_asked = -1;
+                if (yielded_at < 0 && (armed >= 0 || asked >= 0))
+                    yield_no(armed >= 0 ? armed : asked, "the read had no chunk boundary left that allows it");
             }
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (head_restore() != 0) return 1;
@@ -23513,6 +23882,10 @@ int main(int argc, char** argv) {
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
+            if (read_yield_env()) {   // (STRATA_READ_YIELD: answered when the prompt was done)
+                ov_yield_slot.store(-1);
+                yield_asked = -1;
+            }
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
