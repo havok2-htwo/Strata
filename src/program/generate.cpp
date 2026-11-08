@@ -343,6 +343,48 @@ const bool crash_bt_installed = [] {
 #endif
 
 
+// STRATA_PIPE_OVERLAP: a batch admission's prompt read beside the pipelined slot windows, built only where it was
+// tested (Linux, CUDA); elsewhere the env does nothing.
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+constexpr bool kPipeOverlapBuild = true;
+#else
+constexpr bool kPipeOverlapBuild = false;
+#endif
+// STRATA_PIPE_OVERLAP=1 (read once; off by default)
+bool pipe_overlap_env() {
+    static const bool on = kPipeOverlapBuild && [] {
+        const char* v = std::getenv("STRATA_PIPE_OVERLAP");
+        return v && v[0] != '0';
+    }();
+    return on;
+}
+// STRATA_PIPE_OVERLAP's debug knobs (tests only; unset: 0, nothing changes).  STRATA_PIPE_OVERLAP_FORCE_PADUP=1: a group
+// started during an overlapped read always runs padded up (a wider layout whose extra rows park no conversation, else
+// it waits).  STRATA_PIPE_OVERLAP_FORCE_WAIT=1: never padded up, a group whose own layout is missing waits for the
+// read's end; =2: also a group narrower than the full width waits.  STRATA_PIPE_OVERLAP_TEST_FAULT (the fault paths,
+// once per process, during an overlapped read): poll (a window's poll fails), throw (the control-line scan throws),
+// stage (stage 2's chunk fails), stall (the read thread hangs after its read), cuda (the read reports a CUDA fault
+// after its read: #224's exit, on a sound context).
+enum class OvFault { none, poll, thrown, stage, stall, cuda };
+struct PipeOverlapDebug {
+    int force_padup = 0, force_wait = 0;
+    OvFault fault = OvFault::none;
+};
+const PipeOverlapDebug& pipe_overlap_debug() {
+    static const PipeOverlapDebug d = [] {
+        PipeOverlapDebug r;
+        if (!pipe_overlap_env()) return r;
+        if (const char* v = std::getenv("STRATA_PIPE_OVERLAP_FORCE_PADUP")) r.force_padup = std::atoi(v);
+        if (const char* v = std::getenv("STRATA_PIPE_OVERLAP_FORCE_WAIT")) r.force_wait = std::atoi(v);
+        if (const char* v = std::getenv("STRATA_PIPE_OVERLAP_TEST_FAULT")) {
+            const std::string f = v;
+            r.fault = f == "poll" ? OvFault::poll : f == "throw" ? OvFault::thrown : f == "stage" ? OvFault::stage
+                    : f == "stall" ? OvFault::stall : f == "cuda" ? OvFault::cuda : OvFault::none;
+        }
+        return r;
+    }();
+    return d;
+}
 // STRATA_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
 // loop is dropped without draining the groups first.  A pipelined read never gives way (batch_read_piece), so the
 // BYIELD is for a read that has ended, and the drain (and the refill after it) did nothing for it
@@ -7531,6 +7573,11 @@ int main(int argc, char** argv) {
         // longer window up in parts)
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
+        // STRATA_PIPE_OVERLAP_MTP_PRIO (an A/B knob of STRATA_PIPE_OVERLAP on a pipelined batch): 1 = the drafter's
+        // stream at the greatest priority (its prompt K/V then competes with the windows on the last card), 0 = the
+        // default one; unset: as before (the default here: only --pipeline-windows 2 raises it)
+        if (pipe_overlap_env() && o.batch > 0 && o.batch_groups > 1 && !stages.empty())
+            if (const char* v = std::getenv("STRATA_PIPE_OVERLAP_MTP_PRIO")) mtp.set_stream_priority(std::atoi(v) != 0 ? 1 : 0);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -11788,6 +11835,14 @@ int main(int argc, char** argv) {
         };
         auto pcie_num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
+        // STRATA_PIPE_OVERLAP on a pipelined batch (the slot groups through the split's stages): every stage's window
+        // stream at the device's greatest priority, ahead of a prompt read's work (STRATA_PIPE_OVERLAP_PRIO=0: as before)
+        static const bool pipe_overlap_prio_env = [] {
+            const char* v = std::getenv("STRATA_PIPE_OVERLAP_PRIO");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool pipe_overlap_prio = pipe_overlap_env() && pipe_overlap_prio_env && o.batch > 0 && o.batch_groups > 1 &&
+                                       !stages.empty();
         // a layer split's hand-off buffers (and its pipelined windows) hold kVerifyMaxT rows: --lookup-max-t stops there
         if (n_stages > 1 && o.spec > strata::kernels::kVerifyNarrowT) {
             std::fprintf(stderr, "strata serve: --lookup-max-t %d: a layer split's windows stop at %d tokens\n",
@@ -11903,6 +11958,7 @@ int main(int argc, char** argv) {
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
                     // rows, the hand-off's size) and bounds its captured batch layouts like the first (below)
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    gs.ver.set_stream_priority_high(pipe_overlap_prio);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
@@ -11982,6 +12038,7 @@ int main(int argc, char** argv) {
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
         ver.set_remote_expert_opt(remote_opt.get());
+        ver.set_stream_priority_high(pipe_overlap_prio);
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
@@ -13004,6 +13061,10 @@ int main(int argc, char** argv) {
             if (std::strcmp(what, "prompt") == 0) nf_prompt_windows = true;
             return true;
         };
+        // STRATA_PIPE_OVERLAP: every stage's finished chunk beats here - an overlapped read's own heartbeat, since the
+        // slots' windows keep the watchdog's beating meanwhile; and whether such a read runs (the test faults)
+        std::atomic<int64_t> ov_read_beat{0};
+        std::atomic<bool> ov_reading{false};
         auto imgs_below = [&](const std::vector<ImgKey>& all, int64_t L) {
             std::vector<ImgKey> v;
             for (const ImgKey& k : all) if (k.start < L) v.push_back(k);
@@ -13301,6 +13362,15 @@ int main(int argc, char** argv) {
                 strata::prefill::Prefill& stage_sp = i == 0 ? sp : stages[i - 1]->sp;
                 strata::core::SessionState& stage_ss = i == 0 ? ss : stages[i - 1]->ss;
                 stage_sp.on_stage_chunk = [&, i](int64_t done, std::string& e) -> bool {
+                    if (pipe_overlap_env()) {
+                        ov_read_beat.fetch_add(1, std::memory_order_relaxed);
+                        const OvFault f = pipe_overlap_debug().fault;
+                        static std::atomic<bool> fired{false};
+                        if (f == OvFault::stage && i == 1 && ov_reading.load() && !fired.exchange(true)) {
+                            e = "test fault (STRATA_PIPE_OVERLAP_TEST_FAULT=stage): stage 2's chunk failed";
+                            return false;
+                        }
+                    }
                     if (o.prompt_cache <= 0 || o.prompt_cache_every <= 0 || done < part_next[i]) return true;
                     part_next[i] = done + o.prompt_cache_every;
                     ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
@@ -15598,10 +15668,66 @@ int main(int argc, char** argv) {
         std::vector<PGroup> pg((size_t) (piped ? o.batch_groups : 0));
         std::vector<int> stage_group((size_t) n_pipe, -1);
         int64_t pipe_tick = 0, rr = 0;
+        // STRATA_PIPE_OVERLAP=1: the PLE table is read by a prompt's chunks and the stage-0 windows at once. Switched on
+        // here and nowhere else (off: every entry under the table's lock, plain FIFO reads, as before): the rows read
+        // outside the lock, the windows' rows as urgent reads, and in Direct mode STRATA_PIPE_OVERLAP_PLE_RESERVE
+        // (default 16) read slots kept for them.
+        if (pipe_overlap_env() && piped) {
+            static const int ple_reserve = [] {
+                const char* v = std::getenv("STRATA_PIPE_OVERLAP_PLE_RESERVE");
+                return v ? std::max(0, std::atoi(v)) : 16;
+            }();
+            ple_table.set_concurrent(true);
+            ple_table.set_urgent_reserve((uint32_t) ple_reserve);
+            for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_ple_urgent(true);
+        }
+        std::set<std::string> ov_refused_logged;   // STRATA_PIPE_OVERLAP: why a read was not overlapped, said once each
+        // STRATA_PIPE_OVERLAP: while a batched prompt segment is read on its own thread (read_overlapped), pump keeps the
+        // groups going, but applies no pending swap, keeps the all-idle line for after the read, and starts a group only
+        // on a layout every stage has captured (ov_layout).  The rows the groups produced are pipe_rows (never reset).
+        bool ov_active = false;
+        bool ov_err_printed = false;   // the request's failure was already answered (pump's ERR)
+        bool ov_cuda_fault = false;    // the overlapped read ended on a CUDA fault: #224's exit, below
+        int64_t ov_padded = 0, ov_waited = 0;   // groups started padded up / start deferred during reads
+        std::vector<char> ov_wait_seen;         // ... (a group's deferral counted once per read)
+        double ov_dref = 0;                     // the slots' decode rate (rows/s) between an admission and the next
+        Clock::time_point ov_dec_t0 = Clock::now();
+        int64_t ov_dec_rows0 = 0;
+        bool ov_dec_valid = false;
         auto pipe_inflight = [&] { for (const PGroup& x : pg) if (x.inflight) return true; return false; };
         auto group_active = [&](int gi) {
             for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) return true;
             return false;
+        };
+        // During an overlapped read: the width group gi runs at if it starts now, or 0 (it waits). Its own width (up to
+        // its last active slot) when every stage holds that layout (overlap_prepare captured every width an active
+        // group may shrink to), else the narrowest wider one every stage holds (the extra rows are pad rows, as below
+        // its own width) whose extra rows park no conversation - a pad row there would cost the slot its cache, which
+        // the run without the overlap keeps (the slot being read into is overwritten anyway) - else none: no capture
+        // runs beside the read.  Every stage's table is looked at first, as stage_batch does (the graph's key).
+        // (STRATA_SLOT_PARK: a pad row over a slot whose capture still runs is pump's slot_park_blocks wait.)
+        auto ov_layout = [&](int gi) -> int {
+            int S0 = 0;
+            for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) S0 = t + 1;
+            if (S0 == 0) return 0;
+            for (int k = 0; k < n_pipe; ++k) if (!stage_verifier(k).ar_live()) return 0;
+            auto held = [&](int S) {
+                for (int k = 0; k < n_pipe; ++k) if (!stage_verifier(k).has_batch_layout(gi * GS, S)) return false;
+                return true;
+            };
+            auto parks = [&](int S) {   // a row in [S0, S) would write a parked conversation
+                for (int t = S0; t < S; ++t) {
+                    const int b = gi * GS + t;
+                    if (b != admit_slot && (bs[(size_t) b].cached || bs[(size_t) b].partial)) return true;
+                }
+                return false;
+            };
+            const PipeOverlapDebug& dbg = pipe_overlap_debug();
+            if (dbg.force_padup == 0 && !(dbg.force_wait >= 2 && S0 < GS) && held(S0)) return S0;
+            if (dbg.force_wait == 0)   // (from S0 itself only at the full width: FORCE_PADUP's own full width)
+                for (int S = std::min(S0 + 1, GS); S <= GS; ++S)
+                    if (held(S) && !parks(S)) return S;
+            return 0;
         };
         // ---- STRATA_SLOT_PARK (slot_park_env): a pipelined slot's conversation, captured when the slot ends (on one
         // StageQueueThreads thread per stage device, through two pinned staging blocks per device of its own) and put
@@ -16188,6 +16314,40 @@ int main(int argc, char** argv) {
         };
         // STRATA_P4_TIMING=1 / STRATA_P4_TRACE=PATH: where a pipelined window's time goes (pipe_probe.hpp; off: a branch)
         strata::program::PipeProbe p4(n_pipe, pg.size());
+        // all idle: the timing line, as batch_step (pump's; STRATA_PIPE_OVERLAP: also after an overlapped read, which keeps
+        // it for then)
+        auto idle_report = [&](bool reset_busy) {
+            const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
+            p4.span_end(wall);
+            pc.flush(wall, pc_ex());
+            char pa_txt[160] = "";
+            if (pipe_adapt_every > 0)
+                std::snprintf(pa_txt, sizeof pa_txt, "; adaptive tier (STRATA_PIPE_ADAPT_EVERY): %lld rounds, %lld experts "
+                              "swapped in, %.0f ms", (long long) pa_rounds, (long long) pa_swaps, pa_ms);
+            std::fprintf(stderr, "strata batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = "
+                                 "%.1f rows/s (admissions included)%s", o.batch_groups, GS, (long long) bt_windows,
+                         (long long) bt_rows, wall, 1000.0 * bt_rows / std::max(wall, 1e-9), pa_txt);
+            if (pmtp)
+                std::fprintf(stderr, " (%lld of %lld MTP proposals kept)", (long long) bt_accepted, (long long) bt_tokens);
+            std::fprintf(stderr, "\n");
+            if (sp_waited > 0)
+                std::fprintf(stderr, "strata batch: STRATA_SLOT_PARK: %lld group start%s waited for a slot's capture, "
+                                     "%.1f ms in all\n", (long long) sp_waited, sp_waited == 1 ? "" : "s", sp_wait_ms);
+            sp_waited = 0;
+            sp_wait_ms = 0.0;
+            p4.flush();
+            pa_rounds = pa_swaps = 0;
+            pa_ms = 0;
+            for (int k = 0; k < n_pipe; ++k) {
+                const std::string pr = stage_verifier(k).profile_report();
+                if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %d (ms/window):%s\n", k + 1, pr.c_str());
+            }
+            bt_windows = bt_rows = bt_tokens = bt_accepted = 0;
+            // (not while a prompt is read in a request: its windows ran beside it, and the watchdog stays on for
+            // the rest of the read, STRATA_PIPED_CONCURRENT; the request's end turns it off.  reset_busy false:
+            // STRATA_PIPE_OVERLAP's line after its read, inside its request)
+            if (reset_busy && !in_prompt_read) strata::core::progress().busy.store(false);
+        };
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
             ++pipe_tick;
@@ -16217,8 +16377,12 @@ int main(int argc, char** argv) {
                 if (gi < 0) continue;
                 strata::core::Verifier& vk = stage_verifier(k);
                 const auto p4_p0 = p4.now();
-                const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
+                int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
                 p4.polled(p4_p0);
+                if (r > 0 && ov_active && pipe_overlap_debug().fault == OvFault::poll && bt_windows >= 2) {
+                    static bool fired = false;   // STRATA_PIPE_OVERLAP_TEST_FAULT=poll: a window "fails" mid-read
+                    if (!fired) { fired = true; r = -1; err = "test fault (STRATA_PIPE_OVERLAP_TEST_FAULT=poll): a batch window failed"; }
+                }
                 if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
                 if (r == 0) continue;
                 p4.done(k, gi);
@@ -16303,12 +16467,17 @@ int main(int argc, char** argv) {
                                 }
                         continue;
                     }
+                    int ov_S = 0;   // during an overlapped read: the width it starts at (ov_layout)
                     for (int j = 0; j < (int) pg.size() && pick < 0; ++j) {
                         const int gi = (int) ((rr + j) % (int64_t) pg.size());
                         if (pg[(size_t) gi].inflight || !group_active(gi)) continue;
+                        if (ov_active && (ov_S = ov_layout(gi)) == 0) {   // no layout without a capture: after the read
+                            if (gi < (int) ov_wait_seen.size() && !ov_wait_seen[(size_t) gi]) { ov_wait_seen[(size_t) gi] = 1; ++ov_waited; }
+                            continue;
+                        }
                         // STRATA_SLOT_PARK: a pad row would write a slot whose capture is still running: the other groups
-                        // go first
-                        if (slot_park_on && slot_park_blocks(gi, 0)) {
+                        // go first (an overlapped read's start: up to the width it pads up to)
+                        if (slot_park_on && slot_park_blocks(gi, ov_active ? ov_S : 0)) {
                             if (!sp_waiting[(size_t) gi]) {
                                 sp_waiting[(size_t) gi] = 1;
                                 sp_wait_t0[(size_t) gi] = Clock::now();
@@ -16360,6 +16529,10 @@ int main(int argc, char** argv) {
                             G.S = t + 1;
                             ++G.active;
                         }
+                        if (ov_active) {   // padded up: the rows past its own width are pad rows (below)
+                            if (ov_S > G.S) ++ov_padded;
+                            G.S = ov_S;
+                        }
                         for (int t = 0; t < G.S; ++t) {
                             BSlot& sl = bs[(size_t) (pick * GS + t)];
                             G.tok[t] = sl.active ? sl.x : 0;
@@ -16389,7 +16562,7 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     drive.d.failed = false;
-                    apply_pending(false);
+                    if (!ov_active) apply_pending(false);   // an overlapped read: the expert tables stay as they are
                 }
                 PGroup& G = pg[(size_t) pick];
                 strata::core::progress().busy.store(true);
@@ -16445,37 +16618,8 @@ int main(int argc, char** argv) {
             }
             // every slot done: the last commits have run before anything reads a slot (between windows nothing does)
             if (pmtp && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
-            if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
-                const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
-                p4.span_end(wall);
-                pc.flush(wall, pc_ex());
-                char pa_txt[160] = "";
-                if (pipe_adapt_every > 0)
-                    std::snprintf(pa_txt, sizeof pa_txt, "; adaptive tier (STRATA_PIPE_ADAPT_EVERY): %lld rounds, %lld experts "
-                                  "swapped in, %.0f ms", (long long) pa_rounds, (long long) pa_swaps, pa_ms);
-                std::fprintf(stderr, "strata batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = "
-                                     "%.1f rows/s (admissions included)%s", o.batch_groups, GS, (long long) bt_windows,
-                             (long long) bt_rows, wall, 1000.0 * bt_rows / std::max(wall, 1e-9), pa_txt);
-                if (pmtp)
-                    std::fprintf(stderr, " (%lld of %lld MTP proposals kept)", (long long) bt_accepted, (long long) bt_tokens);
-                std::fprintf(stderr, "\n");
-                if (sp_waited > 0)
-                    std::fprintf(stderr, "strata batch: STRATA_SLOT_PARK: %lld group start%s waited for a slot's capture, "
-                                         "%.1f ms in all\n", (long long) sp_waited, sp_waited == 1 ? "" : "s", sp_wait_ms);
-                sp_waited = 0;
-                sp_wait_ms = 0.0;
-                p4.flush();
-                pa_rounds = pa_swaps = 0;
-                pa_ms = 0;
-                for (int k = 0; k < n_pipe; ++k) {
-                    const std::string pr = stage_verifier(k).profile_report();
-                    if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %d (ms/window):%s\n", k + 1, pr.c_str());
-                }
-                bt_windows = bt_rows = bt_tokens = bt_accepted = 0;
-                // (not while a prompt is read in a request: its windows ran beside it, and the watchdog stays on for
-                // the rest of the read, STRATA_PIPED_CONCURRENT; the request's end turns it off)
-                if (!in_prompt_read) strata::core::progress().busy.store(false);
-            }
+            // all idle: the timing line, as batch_step (an overlapped read: after it, inside its request)
+            if (!ov_active && !pipe_inflight() && !batch_on() && bt_windows > 0) idle_report(true);
             return true;
         };
         // ---- STRATA_PARK_CAPTURE (park_capture_env, AsyncPark).  Stage k's part of the capture, on its thread: the
@@ -16888,6 +17032,26 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+        // STRATA_PIPE_OVERLAP, while a prompt is read beside the groups: a BSTOP that came meanwhile ends its slot at its
+        // next window; a BYIELD is dropped (a pipelined read never gives way, as below)
+        auto scan_ctl_lines = [&] {
+            if (pipe_overlap_debug().fault == OvFault::thrown) {
+                static int scans = 0;   // STRATA_PIPE_OVERLAP_TEST_FAULT=throw: the scan throws mid-read, once
+                if (++scans == 200) throw std::runtime_error("test fault (STRATA_PIPE_OVERLAP_TEST_FAULT=throw)");
+            }
+            std::lock_guard<std::mutex> lk(in_mu);
+            for (auto it = in_lines.begin(); it != in_lines.end();) {
+                if (it->rfind("BSTOP ", 0) == 0) {
+                    const int b = std::atoi(it->c_str() + 6);
+                    if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                    it = in_lines.erase(it);
+                } else if (it->rfind("BYIELD", 0) == 0) {
+                    it = in_lines.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        };
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -16896,10 +17060,19 @@ int main(int argc, char** argv) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
-                // a request reads its prompt through every stage: the groups in flight finish first
-                // (STRATA_PIPE_BYIELD_NODRAIN: not for a BYIELD, which is dropped below)
+                // STRATA_PIPE_OVERLAP: the slots' decode rate since the last admission (ov_dref, for the reads' stats)
+                if (pipe_overlap_env() && piped && line.rfind("BSTOP ", 0) != 0 && line.rfind("BYIELD", 0) != 0) {
+                    const double dt = std::chrono::duration<double>(Clock::now() - ov_dec_t0).count();
+                    if (ov_dec_valid && line.rfind("BGEN", 0) == 0 && dt >= 0.25 && pipe_rows > ov_dec_rows0) {
+                        const double d = (double) (pipe_rows - ov_dec_rows0) / dt;
+                        ov_dref = ov_dref > 0 ? 0.7 * ov_dref + 0.3 * d : d;
+                    }
+                    ov_dec_valid = false;
+                }
+                // a request reads its prompt through every stage: the groups in flight finish first (STRATA_PIPE_OVERLAP,
+                // STRATA_PIPE_BYIELD_NODRAIN: not for a BYIELD, which is dropped below)
                 if (piped && line.rfind("BSTOP ", 0) != 0 &&
-                    !(pipe_byield_nodrain_env() && line.rfind("BYIELD", 0) == 0)) {
+                    !((pipe_overlap_env() || pipe_byield_nodrain_env()) && line.rfind("BYIELD", 0) == 0)) {
                     const int in_flight = (trace || pc.on()) ? (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) {
                                                       return G.inflight; }) : 0;
                     const auto td = Clock::now();
@@ -17031,6 +17204,7 @@ int main(int argc, char** argv) {
             }
             stop_req.store(false);   // a STOP that arrived between requests is stale
             err.clear();
+            ov_err_printed = ov_cuda_fault = false;
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
             // RESTORED <tokens> <bytes> <ms>; SERR <invalid|storage|memory|io> <published 0|1> <reason> for a refusal
@@ -18937,6 +19111,324 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: CPU share for this read: %s (%d slot(s) decoding)\n", busy > 0 ? "off" : "on", busy);
                 }
             };
+            // STRATA_PIPE_OVERLAP=1: may this batched prompt segment [a0, b0) be read while the pipelined slot groups go on
+            // decoding?  Checked live before each segment (with nothing in flight): only where the read and the windows
+            // share nothing that one writes and the other reads, so the slots' tokens and the prompt's are the ones
+            // they get with the slots drained.  False with `why` (the first condition that fails).
+            auto overlap_gate = [&](int64_t a0, int64_t b0, std::string& why) -> bool {
+                if (admit_slot < 0) { why = "not a batch admission (a request beside the slots)"; return false; }
+                if (pipe_inflight()) { why = "slot groups in flight"; return false; }
+                // STRATA_PIPED_MTP: its windows run proposal rows keyed by G.rows/hbase with deferred commits and drafting
+                // chains, none of which ov_layout / the captured group layouts know
+                if (pmtp) { why = "STRATA_PIPED_MTP"; return false; }
+                // the expert tables frozen: no loan (a lent slot holds prompt buffers, its expert runs on the CPU),
+                // every expert in VRAM now and no swap pending, so every stage runs its zero-doorbell graph and the
+                // prompt path reads the same cache slots unchanged (nothing below moves an expert while it reads)
+                for (const PfPart& p : pf_parts)
+                    if (p.first >= 0 || !p.lent.empty()) {
+                        why = "CUDA" + std::to_string(p.dev < 0 ? 0 : p.dev) + "'s prompt path borrows expert cache slots";
+                        return false;
+                    }
+                if (host_res.empty()) { why = "no expert residency table"; return false; }
+                if (const int64_t out = std::count_if(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; })) {
+                    why = std::to_string(out) + " experts are out of VRAM";
+                    return false;
+                }
+                if (!pending.empty()) { why = "adaptive swaps are in flight"; return false; }
+                for (int k = 0; k < n_pipe; ++k)
+                    if (!stage_verifier(k).ar_live()) {
+                        why = "stage " + std::to_string(k + 1) + " runs the doorbell graph (not every expert of its layers "
+                              "in VRAM, or STRATA_VERIFY_ALL_RESIDENT=0)";
+                        return false;
+                    }
+                // what the read would share with the windows, or change under them
+                if (o.kv_resident > 0) { why = "K/V streaming (--kv-resident)"; return false; }
+                if (!req_imgs.empty()) { why = "a picture in the prompt"; return false; }
+                if (sp.embd_rows != nullptr)
+                    for (int64_t i = a0; i < b0; ++i)
+                        if (sp.embd_rows[i] != nullptr) { why = "a picture in the prompt"; return false; }
+                // STRATA_COALESCE_PREFILL's co-read (co_run: park_slot, session_zero, a device-wide sync on this thread)
+                if (!co_set.empty()) { why = "co-reads waiting (STRATA_COALESCE_PREFILL)"; return false; }
+                // layer-major prefill allocates its walk and beats only per super-chunk (default off on a layer split)
+                if (strata::prefill_layer_major_resolve(std::getenv("STRATA_PREFILL_LAYER_MAJOR"), false, sp.stage_count(),
+                                                        strata::qwen_defaults_026())) {
+                    why = "layer-major prefill (STRATA_PREFILL_LAYER_MAJOR)";
+                    return false;
+                }
+                if (peer.valid()) { why = "a --peer-device peer"; return false; }
+                if (remote_caches || remote_opt) { why = "remote expert caches"; return false; }
+                if (fs_swap) { why = "foresight swaps"; return false; }
+                if (strata::kernels::cvec().loaded()) { why = "a control vector"; return false; }
+                if (kvg.on) { why = "the elastic K/V"; return false; }
+                if (std::getenv("STRATA_IDX_FP16_CHECK") || std::getenv("STRATA_CVEC_FUSE_CHECK")) {
+                    why = "a prompt-path check (STRATA_IDX_FP16_CHECK, STRATA_CVEC_FUSE_CHECK)";
+                    return false;
+                }
+                if (!ple_table.concurrent_capable()) {
+                    why = "the PLE table reads on the caller's thread (--ple-sync-submit)";
+                    return false;
+                }
+                if (sp.device() != stage_verifier(0).device()) {
+                    why = "the prompt path's first stage is not on stage 1's card";
+                    return false;
+                }
+                return sp.overlap_safe(why);
+            };
+            // ... and with the gate passed (T_main, nothing in flight): what a read beside the windows may not do itself.
+            // Each stage captures the full-width layout of every group it lacks and, of each active group, every
+            // narrower one it may shrink to during the read (its own width or less: a group can then always run at its
+            // own width), the drafter captures its prompt graphs and sizes its prompt records (and their pinned upload
+            // slots) for a chunk, the prompt path's pinned upload slots are sized for one (#31: on the read's thread a
+            // capture, an allocation or a free takes the driver's lock), and the stages refuse any capture from here on.
+            // False with `why`: the read is not overlapped.
+            auto overlap_prepare = [&](std::string& why) -> bool {
+                const auto t0 = Clock::now();
+                int captured = 0;
+                std::vector<int> ov_narrow(pg.size(), 0);   // each group's own width now (the widest it may shrink to)
+                for (int gi = 0; gi < (int) pg.size(); ++gi)
+                    for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) ov_narrow[(size_t) gi] = t + 1;
+                for (int k = 0; k < n_pipe; ++k) {
+                    int c = 0;
+                    if (!stage_verifier(k).ensure_batch_layouts(GS, (int) pg.size(), c, why, &ov_narrow)) {
+                        (void) cudaGetLastError();
+                        why = "stage " + std::to_string(k + 1) + ": " + why;
+                        return false;
+                    }
+                    captured += c;
+                }
+                // (the largest chunk a run reads: the buffers' chunk; a planned one is never larger)
+                const int64_t ov_chunk = std::max<int64_t>(sp.chunk(), 1);
+                if (use_mtp && !mtp.reserve_prefill(ov_chunk, why)) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                if (!sp.reserve_uploads(ov_chunk))
+                    std::fprintf(stderr, "strata batch: overlapped read: the prompt path's pinned upload slots could not be "
+                                         "reserved (they grow at first use)\n");
+                for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_no_capture(true);
+                if (captured > 0)
+                    std::fprintf(stderr, "strata batch: overlapped read: captured %d group layout%s in %.1f ms\n",
+                                 captured, captured == 1 ? "" : "s",
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                return true;
+            };
+            // ... and the read itself, gate passed and prepared: [a0, b0) is read by sp.run - the same run over the same
+            // chunks as with the slots drained (`plan`: read_part's --prefill-pipe plan, forced as its runs force it) -
+            // on a thread of its own, while this thread keeps the groups going (pump, on captured layouts only) and
+            // applies BSTOPs.  The groups in flight are drained before it returns, so what follows (checkpoint, windows,
+            // the slot copy) runs as before.  `e` is `err`, which pump writes too: a failed window keeps pump's text and
+            // its ERR (ov_err_printed), the read's own goes to stderr.
+            auto read_overlapped = [&](int64_t a0, int64_t b0, const ConvCheckpoint::PromptPlan& plan, std::string& e) -> bool {
+                static const int sleep_us = [] {   // between two turns of the loop below (0: yield only)
+                    const char* v = std::getenv("STRATA_PIPE_OVERLAP_SLEEP_US");
+                    return v ? std::max(0, std::atoi(v)) : 20;
+                }();
+                static const int join_s = [] {   // how long an aborted read may take to end before the engine does
+                    const char* v = std::getenv("STRATA_PIPE_OVERLAP_JOIN_S");
+                    return v ? std::max(1, std::atoi(v)) : 30;
+                }();
+                static const int stall_s = [] {   // the watchdog's limit, on the read's own chunks (the windows beat)
+                    const char* v = std::getenv("STRATA_WATCHDOG_S");
+                    return v ? std::atoi(v) : 60;
+                }();
+                // The read thread ends before this returns, whichever way it returns (an exception included): on an
+                // abort the read is told to stop and every stage's spin waits are released (no stage-0 window waits on
+                // a flag nobody raises); then it gets join_s to end, or the engine ends (a running thread cannot be
+                // left behind).  `end`: the stages capture again, pump runs as before.
+                struct OvGuard {
+                    std::atomic<bool>& done;
+                    std::function<void()> stop, end;
+                    int join_s;
+                    std::thread w;
+                    bool stopped = false, ended = false;
+                    void abort() {
+                        if (!stopped) { stopped = true; stop(); }
+                    }
+                    void finish() {
+                        if (!w.joinable()) return;
+                        const auto t0 = Clock::now();
+                        while (!done.load(std::memory_order_acquire)) {
+                            if (Clock::now() - t0 > std::chrono::seconds(join_s)) {
+                                std::fprintf(stderr, "strata batch: the overlapped prompt read did not end in %d s "
+                                                     "(STRATA_PIPE_OVERLAP_JOIN_S) - stopping the engine\n", join_s);
+                                std::fflush(stdout);
+                                std::fflush(stderr);
+                                std::_Exit(1);
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                        w.join();
+                    }
+                    void end_now() {
+                        if (!ended) { ended = true; end(); }
+                    }
+                    ~OvGuard() {
+                        if (w.joinable() && !done.load()) abort();
+                        finish();
+                        end_now();
+                    }
+                };
+                std::atomic<bool> done{false};
+                bool wok = false;
+                std::string we;
+                int wcuda = 0;
+                OvGuard guard{done,
+                              [&] {
+                                  // the abort is bounded on its own (the releases, then join_s, then _Exit): the
+                                  // watchdog's explicit allowance for it, so the two do not race
+                                  strata::core::progress_allow(5 * n_pipe + join_s + 5);
+                                  stop_req.store(true);
+                                  for (int k = 0; k < n_pipe; ++k) (void) stage_verifier(k).release_gpu_waits(5000);
+                              },
+                              [&] {
+                                  for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_no_capture(false);
+                                  ov_active = false;
+                                  in_prompt_read = false;
+                                  ov_reading.store(false);
+                              },
+                              join_s,
+                              std::thread{}};
+                const auto t0 = Clock::now();
+                const int64_t rows0 = pipe_rows, padded0 = ov_padded, waited0 = ov_waited;
+                const double ple_ms0 = stage_verifier(0).ms_ple_urgent;
+                const int64_t ple_n0 = stage_verifier(0).n_ple_urgent;
+                const strata::kernels::PleTable::IoCounts io0 = ple_table.io_counts();
+                ov_wait_seen.assign(pg.size(), 0);
+                if (trace) std::fprintf(stderr, "strata trace: overlapped read of tokens %lld..%lld starts\n", (long long) a0,
+                                        (long long) b0);
+                share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: decided here, on this thread, as read_part's runs do
+                // in_prompt_read: the pipeline's adaptive rounds (pa_due) and the async tier stand still, and the all-idle
+                // line leaves the watchdog's busy flag alone, as for a read between the windows
+                ov_active = true;
+                in_prompt_read = true;
+                ov_reading.store(true);
+                const bool planned = plan.chunk > 0, plan_single = planned && plan.single;
+                guard.w = std::thread([&] {
+                    strata::aux_cpus::pin_current_thread();   // --aux-cpus (off: nothing), as the prompt path's stage threads
+                    try {
+                        if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);   // (read_part's run does)
+                        wok = sp.run(ids.data() + a0, b0 - a0, a0, we);
+                    } catch (const std::exception& x) {
+                        wok = false;
+                        we = std::string("the prompt read threw: ") + x.what();
+                        sp.join_chain();
+                    } catch (...) {
+                        wok = false;
+                        we = "the prompt read threw";
+                        sp.join_chain();
+                    }
+                    wcuda = (int) cudaPeekAtLastError();   // this thread's: a fault the read saw first
+                    if (pipe_overlap_debug().fault == OvFault::cuda) {   // STRATA_PIPE_OVERLAP_TEST_FAULT=cuda
+                        static std::atomic<bool> fired{false};
+                        if (!fired.exchange(true)) {
+                            wok = false;
+                            we = "test fault (STRATA_PIPE_OVERLAP_TEST_FAULT=cuda): the read reported a CUDA fault";
+                            wcuda = -1;   // (any nonzero: a fault; no CUDA enum, generate.cpp builds for HIP too)
+                        }
+                    }
+                    if (pipe_overlap_debug().fault == OvFault::stall) {   // STRATA_PIPE_OVERLAP_TEST_FAULT=stall
+                        static std::atomic<bool> fired{false};
+                        if (!fired.exchange(true)) std::this_thread::sleep_for(std::chrono::seconds(stall_s + join_s + 60));
+                    }
+                    done.store(true, std::memory_order_release);
+                });
+                bool pump_ok = true, stalled = false;
+                int64_t beat_seen = ov_read_beat.load(std::memory_order_relaxed);
+                auto beat_at = Clock::now();
+                try {
+                    while (!done.load(std::memory_order_acquire)) {
+                        if (!pump(true)) { pump_ok = false; break; }   // pump answered ERR
+                        scan_ctl_lines();
+                        const int64_t b = ov_read_beat.load(std::memory_order_relaxed);
+                        if (b != beat_seen) {
+                            beat_seen = b;
+                            beat_at = Clock::now();
+                        } else if (stall_s > 0 && Clock::now() - beat_at > std::chrono::seconds(stall_s)) {
+                            stalled = true;
+                            break;
+                        }
+                        if (sleep_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+                        else std::this_thread::yield();
+                    }
+                } catch (const std::exception& x) {
+                    e = std::string("the batch slots' loop beside an overlapped prompt read threw: ") + x.what();
+                    std::printf("ERR %s\n", e.c_str());
+                    std::fflush(stdout);
+                    pump_ok = false;
+                }
+                if (stalled) {   // #29, for the read: the windows' beats hide it from the watchdog
+                    strata::core::progress_allow(5 * n_pipe + join_s + 10);   // (the report and the abort below)
+                    std::fprintf(stderr, "strata serve: no prompt chunk finished for %d s during an overlapped read (the "
+                                         "slots went on decoding) - stopping the engine so the server starts it again "
+                                         "(issue #29)\n", stall_s);
+                    stall_report(stderr, 0);
+                    e = "the overlapped prompt read made no progress for " + std::to_string(stall_s) + " s";
+                    std::printf("ERR %s\n", e.c_str());
+                    std::fflush(stdout);
+                    pump_ok = false;
+                }
+                if (!pump_ok) guard.abort();
+                guard.finish();
+                const bool fault = !wok && (wcuda != 0 || sp.chain_cuda_error() != 0);
+                if (!pump_ok) {   // ERR answered: the engine ends (#224's exit on a fault)
+                    ov_err_printed = true;
+                    ov_cuda_fault = fault;
+                    batch_fatal = true;
+                    if (!we.empty()) std::fprintf(stderr, "strata batch: overlapped read: %s\n", we.c_str());
+                    return false;
+                }
+                if (fault) {   // the context is poisoned: no drain, the caller leaves at once (#224) - with every stage's
+                    // spin waits released first (a window the last pump started on a sound card waits on its flag)
+                    guard.abort();
+                    std::fprintf(stderr, "strata batch: overlapped read: a CUDA fault (%s); the stages' spin waits "
+                                         "released\n", we.c_str());
+                    ov_cuda_fault = true;
+                    batch_fatal = true;
+                    e = we;
+                    return false;
+                }
+                const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                const auto td = Clock::now();
+                const bool drained = pipe_drain();   // (ov_active still set: no swap, no all-idle line inside)
+                const double drain_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                guard.end_now();
+                if (!drained) {
+                    ov_err_printed = true;
+                    batch_fatal = true;
+                    if (!we.empty()) std::fprintf(stderr, "strata batch: overlapped read: %s\n", we.c_str());
+                    return false;
+                }
+                if (!batch_on() && bt_windows > 0) idle_report(false);   // every slot ended meanwhile
+                // the stats: lost = the time the slots would have needed for the rows they did not make meanwhile, at
+                // their rate between admissions (D_ref; n/a before one was seen)
+                const int64_t rows = pipe_rows - rows0;
+                const double span_ms = read_ms + drain_ms;
+                char lost[48] = "n/a";
+                if (ov_dref > 0) std::snprintf(lost, sizeof lost, "%.0f ms", span_ms - (double) rows * 1000.0 / ov_dref);
+                const int64_t gn = stage_verifier(0).n_ple_urgent - ple_n0;
+                const strata::kernels::PleTable::IoCounts io1 = ple_table.io_counts();
+                char hit[48] = "n/a";
+                if (io1.requests > io0.requests)
+                    std::snprintf(hit, sizeof hit, "%.1f%%", 100.0 * (double) (io1.cache_hits - io0.cache_hits) /
+                                                                 (double) (io1.requests - io0.requests));
+                std::fprintf(stderr, "strata batch: overlapped read of %lld tokens in %.0f ms (drain %.1f ms); the slots "
+                                     "decoded %lld rows meanwhile, D_ref %.1f rows/s, lost %s of decode; %lld group "
+                                     "starts padded up, %lld waited; stage-1 PLE gather %.3f ms avg over %lld windows, "
+                                     "ple hit %s%s\n",
+                             (long long) (b0 - a0), read_ms, drain_ms, (long long) rows, ov_dref, lost,
+                             (long long) (ov_padded - padded0), (long long) (ov_waited - waited0),
+                             gn > 0 ? (stage_verifier(0).ms_ple_urgent - ple_ms0) / (double) gn : 0.0, (long long) gn, hit,
+                             wok ? "" : (" (" + we + ")").c_str());
+                if (!wok) {
+                    e = we;
+                    return false;
+                }
+                if (a0 == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: as read_part's run notes it
+                    kva_floors.note(ids.data(), sp.kva_floor());
+                    if (use_mtp && mtp.cell_floor_enabled()) mtp.set_cell_floor(sp.kva_floor());
+                }
+                return true;
+            };
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
@@ -19181,6 +19673,24 @@ int main(int argc, char** argv) {
                                  (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     return false;
                 };
+                // STRATA_PIPE_OVERLAP=1: the segment read beside the pipelined groups (read_overlapped), with the chunk
+                // plan above, when the gate passes and the setup succeeds; else the paths below read it as before (with
+                // STRATA_PIPED_CONCURRENT=1 too: its read is then the one for what this gate refuses)
+                if (pipe_overlap_env() && piped && batch_on()) {
+                    static bool both_told = false;
+                    if (!both_told) {
+                        both_told = true;
+                        const char* pc_env = std::getenv("STRATA_PIPED_CONCURRENT");
+                        if (pc_env != nullptr && std::atoi(pc_env) != 0)
+                            std::fprintf(stderr, "strata batch: STRATA_PIPE_OVERLAP=1 and STRATA_PIPED_CONCURRENT=1: a read the "
+                                                 "overlap gate passes is read by STRATA_PIPE_OVERLAP, STRATA_PIPED_CONCURRENT "
+                                                 "reads what it refuses\n");
+                    }
+                    std::string why;
+                    if (overlap_gate(a0, b0, why) && overlap_prepare(why)) return read_overlapped(a0, b0, plan, e);
+                    if (ov_refused_logged.insert(why).second)
+                        std::fprintf(stderr, "strata batch: overlapped read off: %s\n", why.c_str());
+                }
                 // Opt-in, experimental: STRATA_PIPED_CONCURRENT=1 reads the prompt on a thread of its own while
                 // this thread keeps the slot groups decoding through the pipeline (pump), so they never stop for it
                 // and the read has no drain inside it.  The prompt and the windows use their own streams and memory
@@ -19780,11 +20290,14 @@ int main(int argc, char** argv) {
                 }
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
-                        std::fprintf(stderr, "strata serve: %s\n", err.c_str());
-                        std::printf("ERR %s\n", err.c_str());
+                        if (!ov_err_printed) {   // (an overlapped read's failed window: pump answered ERR already)
+                            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                            std::printf("ERR %s\n", err.c_str());
+                        }
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
-                        // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
-                        if (cudaPeekAtLastError() != cudaSuccess) {
+                        // unwinding the destructors on it could hang until the 60 s watchdog: leave at once (a fault
+                        // an overlapped read's threads saw: ov_cuda_fault)
+                        if (cudaPeekAtLastError() != cudaSuccess || ov_cuda_fault) {
                             std::fflush(stdout);
                             std::fflush(stderr);
                             std::_Exit(1);
@@ -21549,6 +22062,11 @@ int main(int argc, char** argv) {
                     }
                 }
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
+                if (pipe_overlap_env() && piped) {   // the slots decode alone from here to the next admission (ov_dref)
+                    ov_dec_t0 = Clock::now();
+                    ov_dec_rows0 = pipe_rows;
+                    ov_dec_valid = true;
+                }
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
                     rows_wait_t = Clock::now();
