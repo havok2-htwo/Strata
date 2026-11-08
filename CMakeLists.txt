@@ -1805,6 +1805,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_stream_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_stream_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
+  # STRATA_PIPE_OVERLAP_KVS: a streamed prompt read (staging pool, prefetch stream, chunk append) beside streamed
+  # decode windows (resolve, attend, pad rows) on another state, serial vs concurrent, bitwise (GPU, synthetic, no model)
+  if(STRATA_ENABLE_CUDA)
+    add_executable(kv_stream_overlap_parity src/kernels/kv_stream_overlap_parity.cpp)
+    target_include_directories(kv_stream_overlap_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(kv_stream_overlap_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME kv_stream_overlap_parity COMMAND kv_stream_overlap_parity)
+    set_tests_properties(kv_stream_overlap_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).
