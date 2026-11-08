@@ -3524,6 +3524,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             stopped_at_ = c0;
             break;
         }
+        // STRATA_READ_YIELD: the run ends at this chunk boundary (the first stage only; never before its first chunk).
+        // A break, not a return: ple_prev is written back below and run() drains the later stages' chunks
+        if (should_yield && hand_in_ == nullptr && c0 > 0 && should_yield(pos0 + c0)) {
+            yielded_at_ = pos0 + c0;
+            break;
+        }
         if (std::getenv("STRATA_TRACE")) {
             static Clock::time_point t0;   // process-wide: the stages run on different threads
             static bool set = false;
@@ -6690,6 +6696,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     if (!tap_layers_.empty() && (split || !on_taps || tap_cap_ <= 0)) { why = "the DFlash2 drafter's prompt taps on a layer split"; return 0; }
     if (kva_config().on) { why = "STRATA_KVA is on"; return 0; }
     if (stop_at_chunk) { why = "a batch read that yields at chunk boundaries"; return 0; }
+    if (should_yield) { why = "a batch read that yields at chunk boundaries (STRATA_READ_YIELD)"; return 0; }
     if (force_chunk_ > 0) { why = "a --prefill-pipe plan sets the chunks of this read"; return 0; }   // (left set for run_impl)
 #if STRATA_EXPERT_NIBBLE_BUILT   // the 4-bit expert slots (STRATA_EXPERT_NIBBLE) are gathered for MMQ only by run_impl
     for (int64_t l = 0; l < g.n_layers; ++l)
@@ -7993,6 +8000,7 @@ bool Prefill::reserve_uploads(int64_t T) {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    yielded_at_ = -1;   // STRATA_READ_YIELD: every way out of this run reports its own stop
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
 #endif

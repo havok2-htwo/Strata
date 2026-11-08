@@ -246,6 +246,17 @@ public:
     /// for its grouping on the host; a policy may count them. Not called on the paths that keep the ids on the GPU.
     std::function<void(int64_t layer, const int32_t* ids, int64_t n)> on_routes;
     int64_t stopped_at() const { return stopped_at_; }
+    /// STRATA_READ_YIELD (opt-in; unset: never set, nothing changes): the sibling of stop_at_chunk that is asked with
+    /// the absolute position, and yielded_at() is absolute.  Checked on the first stage before every chunk but the
+    /// run's first, after `should_stop` and stop_at_chunk, with the position that chunk would start at.  True ends the
+    /// run there as if the prompt had ended: every stage's chunks before it finish (ple_prev written back, the chain
+    /// drained by `run`), so each stage's state holds exactly [pos0, next_pos), and `run` returns true with
+    /// yielded_at() = next_pos.  A run from next_pos on reads the same chunks the uninterrupted run would have (the
+    /// chunk grid is relative to pos0, and next_pos is on it).  Runs on the thread that calls `run`.  The layer-major
+    /// walk declines a run with it set (lm_prepare), as it does for stop_at_chunk.
+    std::function<bool(int64_t next_pos)> should_yield;
+    /// Where the last `run` stopped for should_yield (-1: it read all it was given, or failed).
+    int64_t yielded_at() const { return yielded_at_; }
     /// KVA: the end of the positions the last run approximated (they are a prefix: chunks from the run's first position
     /// on), i.e. the first position whose final rows are real; 0 when that run approximated nothing.  Raised chunk by
     /// chunk, before on_chunk reports the chunk, so the draft layer can skip the chunk's cells.  Reset by every run.
@@ -376,6 +387,7 @@ private:
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
+    int64_t yielded_at_ = -1;           ///< should_yield's stop (yielded_at)
     int64_t kva_floor_ = 0;             ///< kva_floor()
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
