@@ -19385,8 +19385,20 @@ int main(int argc, char** argv) {
                 in_prompt_read = true;
                 ov_reading.store(true);
                 const bool planned = plan.chunk > 0, plan_single = planned && plan.single;
+                // without --aux-cpus the read's thread would inherit the host thread's one core and share it with
+                // pump() and the prompt path's copy threads (started there by the first prompt): both off it, as
+                // upstream's STRATA_PIPED_CONCURRENT read does (its STRATA_PIPED_CONCURRENT_UNPIN=0 keeps them, an A/B)
+                static const bool ov_unpin = [] {
+                    const char* v = std::getenv("STRATA_PIPED_CONCURRENT_UNPIN");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                if (ov_unpin && !strata::aux_cpus::enabled())
+                    if (const int moved = strata::aux_cpus::release_host_inheritors(); moved > 0)
+                        std::fprintf(stderr, "strata batch: %d threads that ran on the host thread's core moved off "
+                                             "it, for overlapped prompt reads\n", moved);
                 guard.w = std::thread([&] {
                     strata::aux_cpus::pin_current_thread();   // --aux-cpus (off: nothing), as the prompt path's stage threads
+                    if (ov_unpin && !strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
                     try {
                         if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);   // (read_part's run does)
                         wok = sp.run(ids.data() + a0, b0 - a0, a0, we);
