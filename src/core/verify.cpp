@@ -10,6 +10,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/arena_carve.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -294,15 +295,7 @@ inline bool g_early_sample() { static const bool on = [] { const char* v = std::
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
-struct Bump {
-    uint8_t* base = nullptr;
-    uint64_t used = 0;
-    template <typename T> T* take(uint64_t n) {
-        T* p = base ? (T*) (base + used) : nullptr;
-        used += (n * sizeof(T) + 255) & ~255ull;
-        return p;
-    }
-};
+using Bump = strata::core::arena_carve::Bump;   // (strata/core/arena_carve.hpp: the carve and its signature)
 
 // #649 (HIP, opt-in A/Bs for the gfx1030 verify timeouts; CUDA never reads them)
 //   STRATA_VERIFY_COHERENT=1  the handshake words and rows in explicitly coherent (fine-grained) host memory
@@ -573,8 +566,9 @@ std::atomic<const Verifier*> g_diag_verifier{nullptr};
 void diag_active_verifier(std::FILE* f) {
     if (const Verifier* v = g_diag_verifier.load()) v->diag(f);
 }
-// #267: every live verifier (a layer split has one per stage), for the release before the engine ends
-constexpr int kLiveMax = 16;
+// #267: every live verifier (a layer split has one per stage), for the release before the engine ends.  32: four stages
+// with --pipeline-windows' second verifiers (8) and STRATA_SPEC_LANES' two per stage (8) were 16 already
+constexpr int kLiveMax = 32;
 std::atomic<Verifier*> g_live[kLiveMax];
 void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
@@ -743,6 +737,9 @@ Verifier::~Verifier() {
     for (auto& row : exec_nr_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
+    for (auto& row : exec_pl_)
+        for (auto& e : row)
+            if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -784,7 +781,7 @@ Verifier::~Verifier() {
     if (df_fork_) cudaEventDestroy(df_fork_);
     for (cudaEvent_t e : df_join_)
         if (e) cudaEventDestroy(e);
-    if (arena_) cudaFree(arena_);
+    if (arena_ && !arena_ext_) cudaFree(arena_);   // (set_external_arena: the owner's)
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_};
@@ -1136,11 +1133,23 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     };
     Bump count;
     carve(count);
-    if (cudaMalloc(&arena_, count.used) != cudaSuccess) {
-        err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
-        return false;
+    arena_bytes_ = count.used;
+    carve_sig_ = count.sig;
+    if (ext_arena_ != nullptr) {   // set_external_arena: another verifier's arena (zeroed by it; one_ is written below)
+        if (count.used > ext_bytes_ || (ext_sig_ != 0 && ext_sig_ != carve_sig_)) {
+            err = "verify: the shared arena (" + std::to_string(ext_bytes_ >> 20) + " MiB) is not laid out like this "
+                  "verifier's (" + std::to_string(count.used >> 20) + " MiB" + (ext_sig_ != 0 && ext_sig_ != carve_sig_ ? ", another carve" : "") + ")";
+            return false;
+        }
+        arena_ = ext_arena_;
+        arena_ext_ = true;
+    } else {
+        if (cudaMalloc(&arena_, count.used) != cudaSuccess) {
+            err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
+            return false;
+        }
+        cudaMemset(arena_, 0, count.used);
     }
-    cudaMemset(arena_, 0, count.used);
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
@@ -1368,6 +1377,25 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     return true;
 }
 
+bool Verifier::poison_arena(cudaStream_t s, int byte, std::string& err) {
+    if (arena_ == nullptr) return true;
+    const OnDevice on_device(device_);
+    uint8_t* const a = (uint8_t*) arena_;
+    uint8_t* const keep0 = arg_scratch_;           // argmax_rows' scratch, then one_ (carve: adjacent, in this order)
+    uint8_t* const keep1 = (uint8_t*) hist_snap_;  // the buffer carved after one_
+    if (!strata::core::arena_carve::keep_range_ok(a, arena_bytes_, keep0, (const uint8_t*) one_, keep1)) {
+        err = "verify: poison: the carve is not the one poison_arena knows";
+        return false;
+    }
+    if (cudaMemsetAsync(a, byte & 0xff, (size_t) (keep0 - a), s) != cudaSuccess ||
+        cudaMemsetAsync(keep1, byte & 0xff, (size_t) (a + arena_bytes_ - keep1), s) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "verify: poison: a fill failed";
+        return false;
+    }
+    return true;
+}
+
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
 
 // ================================ THE WINDOW, AS CAPTURED ================================
@@ -1400,7 +1428,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
+    const bool self_commit = T == 1 && !always_publish_ && !pl_mode_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
     const int side_mixer_mode = g_side_mixer();
@@ -1929,8 +1957,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 auto idx_append = [&](cudaStream_t ns) {
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                         const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        // (rope_base_: a lane's slot region, STRATA_SPEC_LANES; 0 otherwise)
                         native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
-                                                        n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                        n, rope_base_, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                         rope_scaling(), ns);
                     } else {
                         for (int t = tb; t < te; ++t) {
@@ -2320,7 +2349,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
-            if (remote_opt_ || always_publish_)
+            if (remote_opt_ || always_publish_ || pl_mode_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {
@@ -2810,7 +2839,10 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
+    // set_pl_mode: an all-resident stage records its pipelined windows only while it is all-resident (its exec_ is
+    // the zero-doorbell graph; set_pl_mode refuses it otherwise)
+    if (pl_mode_ && all_resident_ && ar_off_) { err = "verify: pipelined windows with experts out of VRAM"; return false; }
+    cudaGraphExec_t& exec_t = pl_mode_ ? pl_exec(sel_long_, T) : ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
     if (exec_t != nullptr) return true;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
@@ -3043,7 +3075,7 @@ bool Verifier::capture_commit(std::string& err) {
             }
             if (ok && fits && nq > 0) {
                 native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID, commit_ + 2, 1,
-                                                       (int) MT, 0, EPS, il, nq, s, mc, rope_scaling(), cs_);
+                                                       (int) MT, rope_base_, EPS, il, nq, s, mc, rope_scaling(), cs_);
                 qsa_batched = true;
             }
         }
@@ -3078,12 +3110,13 @@ bool Verifier::capture_commit(std::string& err) {
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                 if (!g_no_batch_kv) {
-                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qsa_index * MT * ID, commit_ + 2, 1, (int) MT, 0,
-                                                    (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), cs_);
+                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qsa_index * MT * ID, commit_ + 2, 1, (int) MT,
+                                                    rope_base_, (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                    rope_scaling(), cs_);
                 } else {
                     for (int64_t t = 0; t < MT; ++t)
-                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + t) * ID, commit_ + 2 + t, 0,
-                                                  (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + t) * ID, commit_ + 2 + t,
+                                                  rope_base_, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                   rope_scaling(), cs_);
                 }
                 ++qsa_index;
@@ -3121,7 +3154,8 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
-        const int32_t pos_t = (int32_t) (pos0 + t);
+        // the rope rows: the cell (a lane's slot region from rope_base_, STRATA_SPEC_LANES; the step keeps the cell)
+        const int32_t pos_t = (int32_t) (rope_base_ + pos0 + t);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
@@ -3327,6 +3361,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (pl_mode_) { err = "verify: a serial window while set_pl_mode is on"; return false; }
     // the overlapped split launched this stage's window already: keep the graph variant (#871) chosen for it then,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
@@ -3942,7 +3977,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse()) {
+    if (last_t_ == 1 && !always_publish_ && !pl_mode_ && one_token_self_commit() && !g_qfuse()) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
@@ -5334,7 +5369,7 @@ void Verifier::diag_pipelined(std::FILE* f, const char* name) const {
                  rd(h_flagB_), ev(ev_done_), ev(ev_commit_), (int) commit_live_);
 }
 
-bool Verifier::capture_all(std::string& err) {
+bool Verifier::capture_all(std::string& err, int up_to) {
     const OnDevice on_device(device_);
     if (g_ == nullptr) { err = "verify: capture_all before init"; return false; }
     if (remote_opt_ != nullptr) { err = "verify: pipelined windows do not serve --remote-expert-opt"; return false; }
@@ -5346,9 +5381,10 @@ bool Verifier::capture_all(std::string& err) {
     } no_evict(no_window_eviction_);
     // STRATA_SELECT_LONG: both select variants (see select_long_at): pl_launch takes the one its window's context
     // needs, and nothing can be captured once pipelined windows are in flight.  Without it only [0]
+    pl_up_to_ = up_to;
     for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
         sel_long_ = sl;
-        for (int T = 1; T <= max_t_; ++T)
+        for (int T = 1; T <= (up_to > 0 ? std::min(up_to, max_t_) : max_t_); ++T)
             if (!capture(T, err)) return false;
     }
     sel_long_ = 0;
@@ -5407,7 +5443,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
-    if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+    cudaGraphExec_t const ex_t = pl_mode_ ? pl_exec(sl, T) : exec_[sl][T];   // (set_pl_mode: its own graphs)
+    if (ex_t == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
@@ -5430,7 +5467,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-    const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
+    const cudaError_t le = cudaGraphLaunch(ex_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
@@ -5606,6 +5643,50 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
             ss_->ple_prev[1] = last_tokens_[t];
         }
     ms_commit += ms_since(t0);
+    return true;
+}
+
+bool Verifier::set_pl_mode(bool on, std::string& err) {
+    if (fl_active_) { err = "verify: a window is in flight on this verifier"; return false; }
+    // a window staged ahead (prestage) and never launched: the batch and serial windows stage over its inputs between
+    pl_prestaged_ = false;
+    if (!on) {
+        pl_mode_ = false;
+        return true;
+    }
+    if (g_ == nullptr) { err = "verify: set_pl_mode before init"; return false; }
+    if (always_publish_) { pl_mode_ = false; return true; }   // its normal graphs are the pipelined ones already
+    if (device_plan_) { err = "the device-planned layers (STRATA_VERIFY_DEVICE_PLAN)"; return false; }
+    if (remote_opt_ != nullptr) { err = "--remote-expert-opt"; return false; }
+    refresh_ar();
+    if (all_resident_ && ar_off_) { err = "experts out of VRAM (a prompt loan, a shrink or a swap)"; return false; }
+    pl_mode_ = true;
+    // #3702: a serial window's capture may have freed a window graph of another size (evict_window_graph), and an
+    // all-resident stage's T >= 2 pipelined windows share exec_: capture what capture_all made and is gone now (nothing
+    // in flight, no eviction: every size is wanted at once).  Before capture_all (pl_ple_rows_ empty): nothing yet
+    if (!pl_ple_rows_.empty()) {
+        const OnDevice on_device(device_);
+        struct NoEvict {
+            bool& f;
+            explicit NoEvict(bool& flag) : f(flag) { f = true; }
+            ~NoEvict() { f = false; }
+        } no_evict(no_window_eviction_);
+        const int keep_sl = sel_long_;
+        const int top = pl_up_to_ > 0 ? std::min(pl_up_to_, max_t_) : max_t_;
+        bool ok = true;
+        std::string cerr;
+        for (int sl = 0; ok && sl < (select_long_on() ? 2 : 1); ++sl) {
+            sel_long_ = sl;
+            for (int T = 1; ok && T <= top; ++T)
+                if (pl_exec(sl, T) == nullptr && !capture(T, cerr)) ok = false;
+        }
+        sel_long_ = keep_sl;
+        if (!ok) {
+            pl_mode_ = false;
+            err = "a window graph was freed (#3702) and could not be captured again (" + cerr + ")";
+            return false;
+        }
+    }
     return true;
 }
 

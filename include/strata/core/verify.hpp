@@ -358,6 +358,47 @@ public:
         always_publish_ = on;
         if (on) device_plan_ = false;
     }
+    /// STRATA_SOLO_PIPELINE (opt-in; --pipeline-windows 2 beside --batch slots): this verifier (a stage's even one) also
+    /// runs the batch windows and the serial solo windows, so it is not set_always_publish.  On, its pipelined windows
+    /// (capture_all, pl_launch) run graphs recorded as set_always_publish would record them: every layer publishes its
+    /// rows, no one-token self-commit.  Those are its own graphs (exec_pl_), except a T >= 2 window of an all-resident
+    /// stage, whose zero-doorbell graph is the same either way (it shares exec_).  Refused (false, `err`) with a window
+    /// in flight, the device-planned layers (E-6) or an all-resident stage that has experts out of VRAM now.  A graph
+    /// capture_all made and the window-graph eviction (#3702) freed since is captured again here (nothing in flight);
+    /// if that fails it is refused too.  Off: everything as before.  Nothing in flight.
+    bool set_pl_mode(bool on, std::string& err);
+    bool pl_mode() const { return pl_mode_; }
+    /// STRATA_SPEC_LANES (opt-in): a lane's verifier runs solo windows on a batch slot's sessions, whose rows read the
+    /// slot's own region of the M-RoPE table (SessionState::mrope_base): its windows and commits then rotate at
+    /// `base` + cell, as the slot's batch rows do (the cells - KV writes, steps - are unchanged).  0 (the default, and
+    /// every other verifier): the cell itself, as before.  Before the first capture.
+    void set_rope_base(int32_t base) { rope_base_ = base; }
+    /// STRATA_SPEC_LANES (opt-in, the low-concurrency modes): carve this verifier's device buffers out of `base`
+    /// (`bytes` long), the arena of another verifier of the same card that never runs a window while this one has a
+    /// window, a commit or a reader of its rows outstanding (the engine fences the streams at every switch).  `sig`:
+    /// the owner's carve_signature (0: not checked).  `init` then takes no arena of its own, does not zero this one
+    /// (the owner did) and writes only the constant (one_, the same bytes); it fails when the carve is larger than
+    /// `bytes` or another layout.  The owner frees it; this verifier never does.  Before `init`.
+    void set_external_arena(void* base, size_t bytes, uint64_t sig) { ext_arena_ = base; ext_bytes_ = bytes; ext_sig_ = sig; }
+    /// The device arena (`init`'s, or the one set_external_arena gave), its bytes and a hash of its carve (the offsets
+    /// and sizes of every buffer: two verifiers with the same signature lay their buffers out alike).  After `init`.
+    void* arena() const { return arena_; }
+    size_t arena_bytes() const { return arena_bytes_; }
+    uint64_t carve_signature() const { return carve_sig_; }
+    bool arena_external() const { return arena_ext_; }
+    /// The offset of the arena's first buffer that outlives a window (argmax_rows' self-resetting counter, then the
+    /// constant 1; poison_arena keeps both): what lies below it is the windows' scratch, which another user of the
+    /// arena (the solo pipeline's GDN snapshots in lane 2's, STRATA_SPEC_LANES) may overwrite between windows.  After
+    /// `init` (before it: 0).
+    size_t persist_offset() const {
+        return arena_ != nullptr && arg_scratch_ != nullptr ? (size_t) (arg_scratch_ - (const uint8_t*) arena_) : 0;
+    }
+    /// STRATA_LC_POISON (testing): queue on `s` a fill of every arena byte with `byte`, except the buffers a window
+    /// reads before it writes them: one_ (the constant 1) and argmax_rows' scratch (its counter resets itself to 0 at
+    /// the end of each launch, so the next launch needs it 0).  cudaMemsetAsync only (no kernel).  Nothing in flight.
+    bool poison_arena(cudaStream_t s, int byte, std::string& err);
+    /// All the stage's experts are in its VRAM cache (the zero-doorbell graph is its normal one; ar_live: right now)
+    bool all_resident() const { return all_resident_; }
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
     bool set_adapt_gate(AdaptGate* g) {
@@ -369,7 +410,8 @@ public:
     cudaStream_t stream() const { return cs_; }
     int device() const { return device_; }
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
-    bool capture_all(std::string& err);
+    /// `up_to` > 0: the window sizes 1 .. up_to only (STRATA_SOLO_PIPELINE: the pipelined windows' largest).
+    bool capture_all(std::string& err, int up_to = 0);
     bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     /// Stage a window ahead of its launch (positions, and the PLE rows from `ple_prev` = the two tokens before the
     /// window as they WILL be, their pages prefetched).  A later `pl_launch` of the same window (T, pos0, tokens, and
@@ -570,6 +612,9 @@ private:
     // pipelined windows (pl_launch ...)
     cudaStream_t ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)
     bool always_publish_ = false;
+    bool pl_mode_ = false;                ///< set_pl_mode (STRATA_SOLO_PIPELINE)
+    int32_t rope_base_ = 0;               ///< set_rope_base (STRATA_SPEC_LANES)
+    int pl_up_to_ = 0;                    ///< capture_all's `up_to` (set_pl_mode captures again what #3702 freed)
     bool adapt_gate_wait(int32_t layer, std::string& err);
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
@@ -692,6 +737,10 @@ private:
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
+    /// set_pl_mode (STRATA_SOLO_PIPELINE): the pipelined windows' own graphs, [sel_long_][T] as exec_
+    cudaGraphExec_t exec_pl_[2][strata::kernels::kVerifyLongT + 1] = {};
+    /// set_pl_mode: the graph a pipelined window of T tokens runs (see set_pl_mode)
+    cudaGraphExec_t& pl_exec(int sl, int T) { return all_resident_ && T >= 2 ? exec_[sl][T] : exec_pl_[sl][T]; }
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;
@@ -770,6 +819,12 @@ private:
 
     // device
     void* arena_ = nullptr;
+    size_t arena_bytes_ = 0;               ///< the carve's bytes (arena_bytes)
+    uint64_t carve_sig_ = 0;               ///< carve_signature
+    void* ext_arena_ = nullptr;            ///< set_external_arena (null: init allocates its own)
+    size_t ext_bytes_ = 0;
+    uint64_t ext_sig_ = 0;
+    bool arena_ext_ = false;               ///< arena_ is another verifier's: never freed here
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;

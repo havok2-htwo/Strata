@@ -385,6 +385,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(mrope_regions_test tests/program/mrope_regions_test.cpp)
   target_include_directories(mrope_regions_test PRIVATE include)
   add_test(NAME mrope_regions_test COMMAND mrope_regions_test)
+  # STRATA_SPEC_LANES' shared arenas: the verifier's carve, its signature and poison_arena's keep range (header-only, CPU)
+  add_executable(arena_carve_test tests/core/arena_carve_test.cpp)
+  target_include_directories(arena_carve_test PRIVATE include)
+  add_test(NAME arena_carve_test COMMAND arena_carve_test)
 
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)
