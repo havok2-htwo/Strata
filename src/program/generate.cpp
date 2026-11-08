@@ -21857,9 +21857,12 @@ int main(int argc, char** argv) {
                     }
                 }
                 int64_t piece = piece_now();
-                if (piece <= 0 && read_yield_on && !(!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty())) {
+                if (piece <= 0 && read_yield_on && o.batch > 0 &&
+                    !(!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty())) {
                     // STRATA_READ_YIELD: one run, which stops at a chunk boundary for an armed BYIELD.  The hook runs on
                     // this thread (the first stage's), so it takes the BYIELD lines itself (BSTOPs stay for the loop).
+                    // Only beside slots: the hook turns the layer-major walk off (lm_prepare), which upstream turns on
+                    // by itself on a small card (small_card_prompt_path).  (A picture keeps it: that walk declines it.)
                     // Not for a run that co-reads (STRATA_COALESCE_PREFILL: layer-major, which never asks the hook)
                     struct HookReset {
                         decltype(sp)& p;
