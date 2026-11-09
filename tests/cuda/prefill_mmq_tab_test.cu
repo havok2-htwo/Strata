@@ -534,7 +534,16 @@ int main() {
                                      {GGML_TYPE_IQ4_NL, 2560, 640, "down"},
                                      {GGML_TYPE_Q8_0, 2560, 640, "down"}};
         // the types without a pointer table (the optional Q5_0 / K-quant instances) must keep the gather
+#ifdef STRATA_ORCA_Q4KS_MMQ
+        // Q5_0 has a pointer table in this build (the Unsloth v3.1 downs): 640 columns end 4 blocks into a tile, 4 x 22 B
+        if (!mmq::tab_fits((int) GGML_TYPE_Q5_0, 2560) || mmq::overread_bytes((int) GGML_TYPE_Q5_0, 640) != 88) {
+            std::printf("FAIL: Q5_0 down: no pointer table or over-read %zu != 88\n", mmq::overread_bytes((int) GGML_TYPE_Q5_0, 640));
+            return 1;
+        }
+        for (const ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, GGML_TYPE_Q6_K}) {
+#else
         for (const ggml_type t : {GGML_TYPE_Q5_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, GGML_TYPE_Q6_K}) {
+#endif
             if (mmq::tab_fits((int) t, 1280) || mmq::tab_fits((int) t, 2560)) {
                 std::printf("FAIL: %s reports a pointer table (only the nine tested types have one)\n", ggml_type_name(t));
                 return 1;
