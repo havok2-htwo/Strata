@@ -256,10 +256,13 @@ so the slots never wait for the read and the read is one run with no drain insid
 
 `STRATA_PIPE_OVERLAP=1` (this fork's overlapped read, layer split only) has a decode floor:
 `STRATA_OVERLAP_DECODE_FLOOR=f` (unset or 0: off, today's timing; at most 0.9). While an overlapped read runs and at
-least one slot decodes, every stage pauses after each of its chunks (stream synchronized, before the hand-off) for
-f/(1-f) x its busy time on that chunk, at most `STRATA_OVERLAP_DECODE_FLOOR_CAP_MS` (default 40), so the GPUs' prompt
-streams idle together for about f of the read and the slots' windows run then. A pause at the first stage alone would
-not do it: the later stages keep reading the chunks already handed on and the idle time only moves from GPU to GPU.
+least one slot decodes, every stage pauses after each of its chunks (stream synchronized, before the hand-off) up to
+a common period: the slowest stage's busy time on its chunk plus f/(1-f) of it, that pause at most
+`STRATA_OVERLAP_DECODE_FLOOR_CAP_MS` (default 40). All hand-offs then fall on the same tick, the GPUs' prompt streams
+idle together for about f of the read (40/(S+40) where the cap binds, S the slowest stage's chunk time) and the slots'
+windows run then; the read loses only the slowest stage's pause. A pause at the first stage alone would not do it:
+the later stages keep reading the chunks already handed on and the idle time only moves from GPU to GPU; pauses of
+equal length drift apart down a chain of unequal stages.
 The wait ends at once on a stop or abort, an armed `BYIELD`, or when no slot decodes. Only the timing changes (the
 same chunks in the same order: the replies stay bit-identical); the read gets slower by about that share. One line per
 read: `strata batch: overlap decode floor f (cap C ms): paused X ms over N of M chunks on stage 0 (K at the cap), Y ms

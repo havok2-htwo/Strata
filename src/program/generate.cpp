@@ -14199,10 +14199,13 @@ int main(int argc, char** argv) {
         // STRATA_OVERLAP_DECODE_FLOOR: stage i, its chunk read (stream synchronized, before the hand-off), waits so the
         // slots' windows get the GPUs.  Here and not at the first stage's should_yield: a pause there leaves stages
         // 1..3 reading the chunks already handed on, so the idle time moves one GPU per chunk and never covers all
-        // of them at once; every stage pausing at the end of its own chunk idles all GPUs in the same stretch (each
-        // runs at the pipeline's period).  The wait breaks at once on a stop/abort (OvGuard sets stop_req), an armed
-        // BYIELD, the read's end or no slot decoding; it is at most the cap, so the watchdog never notices it
+        // of them at once.  Every stage waits to the same period (the slowest stage's busy time + its pause), so all
+        // hand-offs fall on one tick and every GPU's prompt stream idles in the same stretch (decode_floor.hpp).  The
+        // wait breaks at once on a stop/abort (OvGuard sets stop_req), an armed BYIELD, the read's end or no slot
+        // decoding; it is about the cap plus the stages' difference, so the watchdog never notices it
         std::vector<Clock::time_point> floor_prev_end(stages.size() + 1);
+        std::unique_ptr<std::atomic<int64_t>[]> floor_busy_us(new std::atomic<int64_t>[stages.size() + 1]);
+        for (size_t k = 0; k <= stages.size(); ++k) floor_busy_us[k].store(0);
         auto overlap_floor_wait = [&](size_t i, const strata::prefill::Prefill& stage_sp) {
             namespace dfl = strata::program::decode_floor;
             const double f = overlap_decode_floor_env(), cap = overlap_decode_floor_cap_env();
@@ -14219,7 +14222,12 @@ int main(int argc, char** argv) {
             // pause (a path that does not set it): no pause then
             const double busy = c0 >= std::max(read_t0, floor_prev_end[i])
                                     ? std::chrono::duration<double, std::milli>(now - c0).count() : 0.0;
-            const double want = pace() ? dfl::pause_ms(f, busy, cap) : 0.0;
+            // every stage's latest busy time (this read's: reset at its start); the slowest sets the period
+            floor_busy_us[i].store((int64_t) (busy * 1000.0), std::memory_order_relaxed);
+            double busy_max = 0.0;
+            for (size_t k = 0; k <= stages.size(); ++k)
+                busy_max = std::max(busy_max, (double) floor_busy_us[k].load(std::memory_order_relaxed) / 1000.0);
+            const double want = pace() ? dfl::aligned_pause_ms(f, busy, busy_max, cap) : 0.0;
             if (i == 0) ov_floor_seen0.fetch_add(1, std::memory_order_relaxed);
             if (want > 0.0) {
                 const auto until = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(want));
@@ -14230,7 +14238,7 @@ int main(int argc, char** argv) {
                 if (i == 0) {
                     ov_floor_us0.fetch_add(us, std::memory_order_relaxed);
                     ov_floor_n0.fetch_add(1, std::memory_order_relaxed);
-                    if (want >= cap) ov_floor_capped0.fetch_add(1, std::memory_order_relaxed);
+                    if (dfl::capped(f, busy_max, cap)) ov_floor_capped0.fetch_add(1, std::memory_order_relaxed);
                 }
             }
             floor_prev_end[i] = Clock::now();
@@ -21230,6 +21238,7 @@ int main(int argc, char** argv) {
                     ov_read_t0.store(Clock::now().time_since_epoch().count());
                     for (auto* c : {&ov_floor_us0, &ov_floor_us_all, &ov_floor_n0, &ov_floor_capped0, &ov_floor_seen0})
                         c->store(0);
+                    for (size_t k = 0; k <= stages.size(); ++k) floor_busy_us[k].store(0);
                 }
                 ov_reading.store(true);
                 const bool planned = plan.chunk > 0, plan_single = planned && plan.single;

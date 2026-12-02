@@ -3,14 +3,19 @@
 //
 // An overlapped read (STRATA_PIPE_OVERLAP) keeps every GPU of the layer split busy with its prompt chunks, and Ampere
 // does not preempt a running block, so the slots' windows beside it lose 77-98 % of their decode.  With a floor f
-// each stage, after each finished chunk (its stream synchronized, before the hand-off to the next stage), waits
-//     pause = min(cap, f / (1 - f) x busy)
-// where busy is the stage's own time on that chunk (Prefill::chunk_started to the hook; not its waits for the
-// neighbours, so the pause never feeds back into the next measurement).  The pipeline runs at the slowest stage's
-// busy + pause, so every GPU's prompt stream idles at least f of the read (the slowest exactly f; less where the cap
-// binds) and the pauses of all stages fall into the same stretch each period, when the windows run.  A pause at the
-// first stage alone would not: the later stages keep reading the chunks already handed on and the idle time only moves
-// from GPU to GPU.  Only the timing changes: the same chunks in the same order, so the outputs stay bit-identical.
+// every stage, after each finished chunk (its stream synchronized, before the hand-off to the next stage), waits
+// until the pipeline's next tick:
+//     period = busy_max + min(cap, f / (1 - f) x busy_max),   pause_k = period - busy_k
+// busy_k: stage k's own time on its chunk (Prefill::chunk_started to the hook, none of its waits for the neighbours,
+// so a pause never feeds back into the next measurement); busy_max: the largest of the stages' latest.  A stage
+// starts its chunk when the stage before hands it on, so when every stage ends its chunk + pause at the same period
+// all hand-offs fall on the same tick and the prompt streams of ALL GPUs idle together for the last
+// min(cap, f/(1-f) x busy_max) of each period: the windows run then.  The faster stages only move idle time they had
+// anyway (waiting for their input) into that stretch, so the read loses just the slowest stage's pause.  Equal-length
+// pauses would not do it with unequal stages (14/12/11/11 layers): the stretches drift apart down the chain.  A pause
+// at the first stage alone would not either: the later stages keep reading the chunks already handed on and the idle
+// time only moves from GPU to GPU.  Only the timing changes: the same chunks in the same order, so the outputs stay
+// bit-identical.
 #pragma once
 
 #include <algorithm>
@@ -51,6 +56,24 @@ inline double pause_ms(double f, double busy_ms, double cap_ms) {
     if (!(f > 0.0) || !(busy_ms > 0.0) || !(cap_ms > 0.0)) return 0.0;
     f = std::min(f, kMaxFloor);
     return std::min(f / (1.0 - f) * busy_ms, cap_ms);
+}
+
+/// The aligned pause of a stage that was busy busy_own on its chunk while the slowest stage's latest was busy_max:
+/// the rest of the period busy_max + pause_ms(f, busy_max, cap_ms).  0 when off or nothing was measured; a stage
+/// slower than busy_max (its value is newer) pauses pause_ms of its own time.  The alignment part (busy_max -
+/// busy_own) is at most busy_own: one slow chunk on another stage (a first chunk, a stall) costs a stage at most
+/// about one chunk's time.
+inline double aligned_pause_ms(double f, double busy_own, double busy_max, double cap_ms) {
+    if (!(busy_own > 0.0)) return 0.0;
+    busy_max = std::max(busy_max, busy_own);
+    const double p = pause_ms(f, busy_max, cap_ms);
+    if (!(p > 0.0)) return 0.0;
+    return p + std::min(busy_max - busy_own, busy_own);
+}
+
+/// Whether the period's pause is the cap (the summary line counts those chunks).
+inline bool capped(double f, double busy_max, double cap_ms) {
+    return f > 0.0 && busy_max > 0.0 && cap_ms > 0.0 && std::min(f, kMaxFloor) / (1.0 - std::min(f, kMaxFloor)) * busy_max >= cap_ms;
 }
 
 /// Whether a stage paces after this chunk at all: the floor is on, an overlapped read runs, at least one slot decodes
