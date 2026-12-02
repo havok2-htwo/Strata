@@ -255,18 +255,22 @@ so the slots never wait for the read and the read is one run with no drain insid
   pictures is read the usual way.
 
 `STRATA_PIPE_OVERLAP=1` (this fork's overlapped read, layer split only) has a decode floor:
-`STRATA_OVERLAP_DECODE_FLOOR=f` (unset or 0: off, today's timing; at most 0.9). While an overlapped read runs and at
-least one slot decodes, every stage pauses after each of its chunks (stream synchronized, before the hand-off) up to
-a common period: the slowest stage's busy time on its chunk plus f/(1-f) of it, that pause at most
-`STRATA_OVERLAP_DECODE_FLOOR_CAP_MS` (default 40). All hand-offs then fall on the same tick, the GPUs' prompt streams
-idle together for about f of the read (40/(S+40) where the cap binds, S the slowest stage's chunk time) and the slots'
-windows run then; the read loses only the slowest stage's pause. A pause at the first stage alone would not do it:
-the later stages keep reading the chunks already handed on and the idle time only moves from GPU to GPU; pauses of
-equal length drift apart down a chain of unequal stages.
-The wait ends at once on a stop or abort, an armed `BYIELD`, or when no slot decodes. Only the timing changes (the
-same chunks in the same order: the replies stay bit-identical); the read gets slower by about that share. One line per
-read: `strata batch: overlap decode floor f (cap C ms): paused X ms over N of M chunks on stage 0 (K at the cap), Y ms
-on all stages`.
+`STRATA_OVERLAP_DECODE_FLOOR=f` (unset or 0: off, today's timing; at most 0.9). While an overlapped read runs and the
+slots decode (an active slot and a group in flight or a row within the last 200 ms: slots whose groups cannot start
+beside the read do not count), every stage pauses after each of its chunks (stream synchronized, the last stage after
+its `on_chunk`, before the hand-off) up to a common period: the slowest stage's busy time S on its chunk plus
+p = f/(1-f) x S. `STRATA_OVERLAP_DECODE_FLOOR_CAP_MS` caps p (unset or 0: no cap, f alone decides; a single pause is
+never longer than 1 s). All hand-offs then fall on the same tick, the GPUs' prompt streams idle together for about f
+of the read (cap/(S+cap) where a cap binds) and the slots' windows run then. The read's time grows to about S/(1-f)
+per chunk, i.e. by f/(1-f) (+33 % at f = 0.25, +50 % at 0.33, +100 % at 0.5), or by cap/S where a cap binds.
+`STRATA_OVERLAP_DECODE_FLOOR_MODE=stage0` (an A/B): only the first stage pauses. In the chain model every GPU gets
+the same idle share per period then, but the idle stretches are staggered by about a stage's chunk from GPU to GPU
+instead of falling together; equal-length pauses drift apart down a chain of unequal stages.
+The wait ends within 1 ms on a stop or abort, an armed `BYIELD`, or when the slots stop decoding. Only the timing
+changes (the same chunks in the same order); more groups run padded up beside reads, so check bit-identity
+(compare_replies, bt16) before relying on it. One line per read: `strata batch: overlap decode floor f (cap C ms |
+no cap[, stage 0 only]): reached R% idle on stage 0 (paused X ms beside B ms busy over N of M chunks, K at the cap),
+Y ms paused on all stages`.
 
 One log line per read (`strata batch: read N tokens on a thread of its own in X ms (concurrent, to Q of T); the slots
 decoded R rows meanwhile (S rows/s; stage k: W windows, H ms host each)`). Built for CUDA and HIP (HIP keeps the default
