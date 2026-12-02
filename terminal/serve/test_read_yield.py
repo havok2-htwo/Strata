@@ -230,6 +230,11 @@ class WithAdmitByNew(unittest.TestCase):
             self.assertTrue(e._shorter_waiting(40000, prompt))
 
 
+def chain_of(ids):
+    from serve.admit_est import chain
+    return chain(ids)
+
+
 class YieldByEst(unittest.TestCase):
     """STRATA_YIELD_BY_EST beside STRATA_ADMIT_BY_NEW: the give-way counts the estimate's cached head too (the engine's
     RAM conversation cache), but never the part of it the estimate learnt from a read in progress, paused, decoding
@@ -383,14 +388,71 @@ class YieldByEst(unittest.TestCase):
         with mock.patch.object(self.e, "spawn", ("x", ["--prompt-cache-root", "4096"], None, None, None, False, None)):
             self.assertEqual(self.e._restore_points(prime, ckpt=False), [])
 
+    PROD = ["--prompt-cache-every", "8192", "--prompt-cache", "12"]
+
+    def spawn(self, args, env=None):
+        return mock.patch.object(self.e, "spawn", ("x", list(args), None, None, env, False, None))
+
     def test_the_grid_follows_the_engines_prompt_cache_every(self):
         with mock.patch.object(server, "YIELD_EST_GRID", None):
             self.assertEqual(self.e._est_grid(), 16384)                 # the engine's default
-            with mock.patch.object(self.e, "spawn", ("x", ["--prompt-cache-every", "8192", "--prompt-cache", "12"],
-                                                     None, None, None, False, None)):
+            with self.spawn(self.PROD):
                 self.assertEqual(self.e._est_grid(), 8192)              # production
+                self.assertEqual(self.e._est_window(), 8 * 8192)        # 12 kept, less root, turn, message, tail
+            with self.spawn(["--prompt-cache-every=8192"]):
+                self.assertEqual(self.e._est_grid(), 8192)              # (one-element form)
+            for args in (["--prompt-cache-every", "0"], ["--prompt-cache", "0"], self.PROD + ["--prompt-cache-spread"]):
+                with self.spawn(args):
+                    self.assertIsNone(self.e._est_grid(), args)         # no periodic checkpoint to count on
         with mock.patch.object(server, "YIELD_EST_GRID", 0):
-            self.assertEqual(self.e._est_grid(), 0)
+            self.assertEqual(self.e._est_grid(), 0)                     # explicit: no deduction
+
+    def test_no_periodic_checkpoints_no_grid_credit(self):
+        """Review: an engine without periodic checkpoints (--prompt-cache-every 0, --prompt-cache 0) gets no grid
+        credit - before, its grid of 0 meant the whole head."""
+        doc = self.SYS + list(range(200000, 232000))
+        self.est.note(doc + list(range(1, 2000)), None, end=True)
+        fan = doc + list(range(300000, 307000))
+        with mock.patch.object(server, "YIELD_EST_GRID", None):
+            for args in (["--prompt-cache-every", "0"], ["--prompt-cache", "0"]):
+                with self.spawn(args):
+                    self.assertEqual(self.entry(fan).credit, 0, args)
+            with self.spawn(self.PROD):
+                self.assertEqual(self.entry(fan).credit, (len(doc) // 256) * 256 - 8192)
+
+    def test_a_head_far_back_from_a_long_prompts_end_gets_no_grid_credit(self):
+        """Review: the engine keeps a chain's newest --prompt-cache checkpoints (least recently used out, the root
+        pinned): of a 100K prompt read at production's 8192 the periodic ones below ~35K are gone.  A prompt that
+        parts from it at 30K restores the root (3,000), not 30K - 8,192; one that parts at 90K a grid less."""
+        p = self.messages([0, 3000, 99000], 100000, 8000000)
+        with mock.patch.object(server, "YIELD_EST_GRID", None), self.spawn(self.PROD):
+            self.complete(p)
+            self.assertEqual(self.est.seq_len(chain_of(p), 29952), 100000)
+            b = p[:30000] + list(range(9000000, 9005000))
+            self.assertEqual(self.entry(b).credit, 3000)
+            c = p[:90000] + list(range(9100000, 9105000))
+            self.assertEqual(self.entry(c).credit, 89856 - 8192)
+
+    def test_points_lie_past_where_the_read_resumed(self):
+        """Review: the engine looks for the turn and message cuts past where the read resumed, and takes the root only
+        for a read from token 0 (generate.cpp's cut_resume, read_from == 0)."""
+        prime = self.prime()
+        with mock.patch.dict("os.environ", {"STRATA_MSG_CKPT_TAIL": "8192"}):
+            self.assertEqual(self.e._restore_points(prime, reused=5000), [10555, 9000])
+            self.assertEqual(self.e._restore_points(prime, reused=9500), [10555])
+            self.assertEqual(self.e._restore_points(prime, reused=10555), [])
+
+    def test_tail_role_token_moves_the_turn_checkpoint(self):
+        """#458 --tail-role-token R: a trailing turn of role R stays out of the turn checkpoint (in front of it)."""
+        R = 77
+        p = self.messages(sorted(self.PRIME_STARTS + [10400]), 10580, 2000000)
+        p[10401] = R
+        with mock.patch.dict("os.environ", {"STRATA_MSG_CKPT_TAIL": ""}):
+            self.assertEqual(self.e._restore_points(p), [3000, 10555])
+            with self.spawn(["--tail-role-token", str(R)]):
+                self.assertEqual(self.e._restore_points(p), [3000, 10400])
+            with self.spawn(["--tail-role-token", str(R)], {"STRATA_MSG_CKPT_TAIL": "8192"}):
+                self.assertEqual(self.e._restore_points(p), [3000, 10400, 9000])
 
     def test_a_warm_ram_cached_turn_is_short(self):
         """The production case: a 104K turn whose head is in the RAM cache (an earlier turn that ended; no slot holds
@@ -710,6 +772,47 @@ class YieldByEstService(FakeEngineCase):
             res = self.race(long_q, follow)
         self.assertEqual(res[follow][0], "ok, done.")
         self.assertFalse(self.yields(), self.log.read_text())
+
+    def test_the_restore_points_are_marked_after_a_read_to_its_end_only(self):
+        """Review: generate_batched's finally marks a request's checkpoints - a max_tokens 1 warm-up too, with the
+        engine's own reused count and ckpt=0 for "strata_checkpoint": false - but not for a read cancelled before its
+        first token, nor after the engine process changed."""
+        self.start(4, says_groups=2)
+        est = self.engine._admit_estimate()
+        calls = []
+        real = self.engine._restore_points
+
+        def rp(ids, ckpt=True, reused=0):
+            calls.append((len(ids), ckpt, reused))
+            return real(ids, ckpt, reused)
+
+        def run(text, max_new, sampling, cancel_in=None):
+            cancel = threading.Event()
+            t = threading.Timer(cancel_in, cancel.set) if cancel_in is not None else None
+            if t:
+                t.start()
+            out = [x for x in self.engine.generate(list(text.encode()), max_new, sampling, cancel) if x is not None]
+            if t:
+                t.cancel()
+            return out
+
+        with mock.patch.object(self.engine, "_restore_points", side_effect=rp):
+            run("warm " * 40, 1, {})
+            self.assertEqual(calls, [(200, True, 0)])                  # (the engine's count: the fake reads all)
+            run("probe " * 40, 1, {"strata_checkpoint": False})
+            self.assertEqual(calls[-1], (240, False, 0))
+            del calls[:]
+            self.assertEqual(run("long " * 600, 16, {}, cancel_in=0.3), [])   # cancelled while its prompt is read
+            self.assertEqual(calls, [])
+            real_note = est.note
+
+            def note(*a, **kw):                                        # the engine process changes under it
+                est.gen = object()
+                return real_note(*a, **kw)
+
+            with mock.patch.object(est, "note", side_effect=note):
+                run("other " * 40, 1, {})
+            self.assertEqual(calls, [])
 
     def test_a_request_sharing_the_running_reads_start_is_not_given_way_to(self):
         self.start(4, says_groups=2, more=["--read-yield", "2"])

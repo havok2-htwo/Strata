@@ -45,7 +45,9 @@ class AdmitEstimate:
 
     def __init__(self, block: int = BLOCK, max_blocks: int = 65536):
         self.block, self.max_blocks = int(block), max(1, int(max_blocks))
-        self.known: dict[int, None] = {}            # chained hash -> None, least recently used first
+        # chained hash -> the longest sequence noted through that block (tokens), least recently used first
+        # (STRATA_YIELD_BY_EST: how far back from that sequence's end a head lies - seq_len)
+        self.known: dict[int, int] = {}
         # the last whole block of each sequence noted with end=True (a prompt + what it generated: the conversation
         # cache holds it to its end, so a prompt that goes on from it restores there; elsewhere only at a checkpoint)
         self.ends: dict[int, None] = {}
@@ -54,6 +56,9 @@ class AdmitEstimate:
         # first block) -> {hash of the tokens from there to the point: the point}, least recently used first.  The
         # engine checkpoints a read prompt at its turn boundary (the last <|im_start|>), in front of its last message
         # (STRATA_MSG_CKPT_TAIL) and at the end of its system prompt (--prompt-cache-root): not at a 256-token block
+        # (A heuristic, like `ends` and `known`: a point outlives what the engine really keeps - its chain cap
+        # (--prompt-cache), the parked conversations' limit, RAM-pressure evictions, a "checkpoint at N skipped" copy
+        # failure.  Bounded by max_points prefixes of at most 16 points.)
         self.points: dict[int, dict[int, int]] = {}
         self.max_points = self.max_ends
         self.lock = threading.Lock()
@@ -76,8 +81,7 @@ class AdmitEstimate:
                     break
                 k += 1
             for h in reversed(ch[:k]):              # touched: deepest first, so the start stays the freshest
-                self.known.pop(h, None)
-                self.known[h] = None
+                self.known[h] = self.known.pop(h, 0) or 0
             self.estimates += 1
         return k * self.block
 
@@ -99,9 +103,9 @@ class AdmitEstimate:
                 self.ends[ch[-1]] = None
                 while len(self.ends) > self.max_ends:
                     del self.ends[next(iter(self.ends))]
+            n = len(ids)
             for h in reversed(ch):                  # deepest first: the start is the most recently used
-                self.known.pop(h, None)
-                self.known[h] = None
+                self.known[h] = max(self.known.pop(h, 0) or 0, n)
             while len(self.known) > self.max_blocks:
                 del self.known[next(iter(self.known))]
                 self.dropped += 1
@@ -116,6 +120,16 @@ class AdmitEstimate:
             return False
         with self.lock:
             return ch[k - 1] in self.ends
+
+    def seq_len(self, ch: list[int], reused: int) -> int:
+        """The longest sequence noted through the last block of a start of `reused` tokens (chain `ch`); 0: unknown.
+        (STRATA_YIELD_BY_EST: the engine keeps only the newest periodic checkpoints of a chain, so a head far back from
+        that sequence's end has none near it.)"""
+        k = -(-int(reused) // self.block)
+        if k <= 0 or k > len(ch):
+            return 0
+        with self.lock:
+            return int(self.known.get(ch[k - 1]) or 0)
 
     def mark(self, ids, points, prefix: list[int] | None = None) -> None:
         """A prompt `ids` was read to its end (its request produced a token): the engine took a conversation

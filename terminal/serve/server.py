@@ -564,7 +564,10 @@ YIELD_REFUSED_S = _timeout_env("STRATA_YIELD_REFUSED_S", 600.0) or 0.0
 # STRATA_MSG_CKPT_TAIL, the end of its system prompt: AdmitEstimate.mark; a warm-up with max_tokens 1 and the real
 # turn that follows it with the same messages, perf3 window 2026-12-02: 10,555 of 10,580 restored); else
 # STRATA_YIELD_EST_GRID tokens less (unset: the engine's own --prompt-cache-every from its arguments, 16384 without
-# one - production's 8192; 0: no deduction).
+# one - production's 8192; none with --prompt-cache 0, --prompt-cache-every 0 or --prompt-cache-spread; 0: no
+# deduction), and that only where the head lies within (--prompt-cache - 4) x --prompt-cache-every tokens of the end of
+# the longest sequence noted through it (the engine keeps a chain's newest --prompt-cache checkpoints: the root, turn
+# and message ones beside the periodic ones - further back only the root is left).
 YIELD_BY_EST = str(os.environ.get("STRATA_YIELD_BY_EST", "")).strip().lower() in ("1", "on", "true", "yes")
 
 
@@ -2787,41 +2790,60 @@ class StrataEngine:
         e.held = (key, v)
         return v
 
+    def _engine_args(self) -> list[str]:
+        return [str(a) for a in ((getattr(self, "spawn", None) or ((), ()))[1] or ())]
+
     def _engine_arg(self, flag: str, default: int) -> int:
-        """An integer engine argument this engine was started with (`flag N`), else `default`."""
-        args = list((getattr(self, "spawn", None) or ((), ()))[1] or ())
-        for i, a in enumerate(args[:-1]):
-            if str(a) == flag:
+        """An integer engine argument this engine was started with (`flag N` or `flag=N`), else `default`."""
+        args = self._engine_args()
+        for i, a in enumerate(args):
+            v = args[i + 1] if a == flag and i + 1 < len(args) else (a[len(flag) + 1:] if a.startswith(flag + "=")
+                                                                      else None)
+            if v is not None:
                 try:
-                    return int(str(args[i + 1]).strip())
+                    return int(v.strip())
                 except ValueError:
                     break
         return default
 
-    def _est_grid(self) -> int:
-        """STRATA_YIELD_BY_EST: the tokens a head that ends at no known restore point counts less - STRATA_YIELD_EST_GRID,
-        unset: the engine's --prompt-cache-every (its periodic checkpoints are at most that far apart; 16384 its
-        default, production 8192)."""
+    def _est_grid(self) -> int | None:
+        """STRATA_YIELD_BY_EST: the tokens a head that ends at no known restore point counts less - STRATA_YIELD_EST_GRID
+        (0: no deduction); unset: the engine's --prompt-cache-every (its periodic checkpoints are at most that far
+        apart; 16384 its default, production 8192).  None: no grid credit at all - an engine without periodic
+        checkpoints (--prompt-cache 0, --prompt-cache-every 0), or with --prompt-cache-spread (its kept checkpoints
+        spread back from the end, gaps of no known bound)."""
         if YIELD_EST_GRID is not None:
             return YIELD_EST_GRID
-        return max(0, self._engine_arg("--prompt-cache-every", 16384))
+        every = self._engine_arg("--prompt-cache-every", 16384)
+        if every <= 0 or self._engine_arg("--prompt-cache", 6) <= 0 or "--prompt-cache-spread" in self._engine_args():
+            return None
+        return every
 
-    def _restore_points(self, ids, ckpt: bool = True) -> list[int]:
-        """STRATA_YIELD_BY_EST: where the engine checkpoints a prompt `ids` it reads to its end (generate.cpp's cuts
-        with a checkpoint): the turn boundary - the last <|im_start|> (--turn-token), whose checkpoint the next turn
-        of the chat restores, 10,555 of a 10,580-token prompt - (`ckpt` False: a "strata_checkpoint": false request,
-        ckpt=0: none); with STRATA_MSG_CKPT_TAIL=N the <|im_start|> in front of the last message when that is at most N
-        tokens and the prefix at least 8192 (message_boundary.hpp); the end of the system prompt - the first
-        <|im_start|> past token 0 - when it is --prompt-cache-root (2048) tokens or more (the pinned chain root).  The
-        periodic checkpoints (every --prompt-cache-every tokens from where the read resumed) are not known here: the
-        grid rule covers them.  (#458 --tail-role-token puts the turn checkpoint in front of a short trailing effort
-        turn instead: a later prompt that shared that turn too would be credited at most that short turn too much.)"""
+    def _est_window(self) -> int:
+        """STRATA_YIELD_BY_EST: how far back from a sequence's end the engine still holds its periodic checkpoints.
+        A chain keeps its --prompt-cache (default 6) checkpoints, least recently used out (conv_cache::eviction_victim,
+        the root pinned): beside the root, the turn and the message (or tail) checkpoints the newest periodic ones -
+        about (--prompt-cache - 4) x --prompt-cache-every tokens; 0: none (a head - grid is credited nowhere)."""
+        every = self._engine_arg("--prompt-cache-every", 16384)
+        return max(0, self._engine_arg("--prompt-cache", 6) - 4) * max(0, every)
+
+    def _restore_points(self, ids, ckpt: bool = True, reused: int = 0) -> list[int]:
+        """STRATA_YIELD_BY_EST: where the engine checkpoints a prompt `ids` it read to its end, resumed at `reused` (the
+        engine's own count; generate.cpp's cuts with a checkpoint, all past `reused`): the turn boundary - the last
+        <|im_start|> (--turn-token) past `reused`, whose checkpoint the next turn of the chat restores, 10,555 of a
+        10,580-token prompt; #458 --tail-role-token: the <|im_start|> in front of a trailing turn of that role instead
+        - (`ckpt` False: a "strata_checkpoint": false request, ckpt=0: none); with STRATA_MSG_CKPT_TAIL=N the
+        <|im_start|> in front of the last message (before that turn checkpoint) when that message is at most N tokens
+        and the prefix at least 8192 (message_boundary.hpp); the end of the system prompt - the first <|im_start|>
+        past token 0 - when it is --prompt-cache-root (2048) tokens or more, for a read from token 0 only (the pinned
+        chain root).  The periodic checkpoints (every --prompt-cache-every tokens from where the read resumed) are not
+        known here: the grid rule covers them."""
         turn = self._engine_arg("--turn-token", self.TURN_ID)
-        if turn < 0 or self._engine_arg("--prompt-cache", 1) <= 0:
+        if turn < 0 or self._engine_arg("--prompt-cache", 6) <= 0:
             return []
-        n = len(ids)
+        n, reused = len(ids), max(0, int(reused or 0))
         last = -1
-        for i in range(n - 1, 0, -1):
+        for i in range(n - 1, reused, -1):
             if ids[i] == turn:
                 last = i
                 break
@@ -2829,18 +2851,25 @@ class StrataEngine:
             return []
         out = []
         root_min = self._engine_arg("--prompt-cache-root", 2048)
-        if root_min > 0:
+        if root_min > 0 and reused == 0:
             for i in range(1, last):
                 if ids[i] == turn:
                     if i >= root_min:
                         out.append(i)
                     break
         if ckpt:
+            role = self._engine_arg("--tail-role-token", -1)
+            if role >= 0:                               # #458: the trailing turn of that role stays out
+                for i in range(last - 1, reused, -1):
+                    if ids[i] == turn:
+                        if i + 1 < n and ids[i + 1] == role:
+                            last = i
+                        break
             out.append(last)
             env = (getattr(self, "spawn", None) or (None,) * 5)[4] or {}
             tail = _msg_ckpt_tail(env.get("STRATA_MSG_CKPT_TAIL", os.environ.get("STRATA_MSG_CKPT_TAIL")))
             if tail > 0:
-                for i in range(last - 1, 0, -1):
+                for i in range(last - 1, reused, -1):
                     if last - i > tail:
                         break
                     if ids[i] == turn:
@@ -2855,20 +2884,26 @@ class StrataEngine:
         conversation cache holds that sequence to its end); else the deepest checkpoint of an earlier read it starts
         with (AdmitEstimate.restorable: _restore_points of a prompt read to its end - up to its turn boundary, which
         may lie past the head's whole blocks) or the head less _est_grid (a periodic checkpoint is at most that far
-        back), whichever is more."""
+        back - only within _est_window of the end of the longest sequence noted through the head: the engine evicts a
+        chain's oldest checkpoints), whichever is more."""
         reused = int(reused)
         if est is None or ch is None or reused <= 0:
             return 0
         grid = self._est_grid()
         try:
-            if grid <= 0 or est.at_end(ch, reused):
+            if grid == 0 or est.at_end(ch, reused):
                 return reused
             p = est.restorable(ids, ch, reused) if ids is not None else 0
+            g = 0
+            if grid is not None and reused > grid:
+                L = est.seq_len(ch, reused)
+                if 0 < L and L - (reused - grid) <= self._est_window():
+                    g = reused - grid
         except Exception:
             return 0
         if ids is not None:
             p = min(p, len(ids) - 1)
-        return max(p, reused - grid, 0)
+        return max(p, g, 0)
 
     def _est_taints(self) -> list:
         """STRATA_YIELD_BY_EST (the caller holds slot_cv): the reads whose noted blocks may not be cached (EstRead):
@@ -2930,7 +2965,8 @@ class StrataEngine:
                         d += 1
                     if d >= len(ach):                   # its whole noted prompt is read now
                         continue
-                    nr = EstRead(a.gen, max(a.reused, d * block - self._est_grid()), ach, block, d * block)
+                    g = self._est_grid()             # (None: no periodic checkpoint to count on)
+                    nr = EstRead(a.gen, a.reused if g is None else max(a.reused, d * block - g), ach, block, d * block)
                     if nr.h is not None:
                         keep.append(nr)
                 if changed:
@@ -3830,8 +3866,10 @@ class StrataEngine:
             if (YIELD_BY_EST and est is not None and est_chain is not None and out and same and
                     est.gen == born):                   # STRATA_YIELD_BY_EST: its prompt was read to its end: the
                 try:                                    # engine's checkpoints in it (a max_tokens 1 warm-up's too)
-                    est.mark(ids, self._restore_points(ids, (sampling or {}).get("strata_checkpoint") is not False),
-                             est_chain)
+                    r0 = self.last.get("reused") if isinstance(self.last, dict) else None
+                    if r0 is not None:                  # (its checkpoints lie past where its read resumed: the
+                        est.mark(ids, self._restore_points(  # engine's count, its first read's for a continued leg)
+                            ids, (sampling or {}).get("strata_checkpoint") is not False, int(r0)), est_chain)
                 except Exception:
                     pass
             if admit_wait:
