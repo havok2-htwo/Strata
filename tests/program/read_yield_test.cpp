@@ -4,6 +4,8 @@
 #include "strata/program/read_yield.hpp"
 
 #include <cstdio>
+#include <deque>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -257,6 +259,38 @@ int main() {
         // a newer read paused into 11 after the line (another length) is kept by a stale BDROP 11 85095
         paused(sl[11], 30720);
         CHECK(!ry::drop_park(sl[11], q) && sl[11].partial && ry::pin_slot(sl, 11, 2, n, ok) == 11);
+
+        // the queue: a BDROP behind a running read, then a BYIELD for the same slot (taken ahead of the queue).
+        // take_drops takes exactly that slot's BDROP lines, in order, and leaves the rest as it was
+        std::deque<std::string> in = {"BDROP 11 4096", "BGEN 3 64 1,2,3", "BDROP 5 77", "BSTOP 2", "BDROP 11",
+                                      "BDROP 110 9", "BDROPX 11"};
+        const std::vector<std::string> mine = ry::take_drops(in, 11);
+        CHECK((mine == std::vector<std::string>{"BDROP 11 4096", "BDROP 11"}));
+        CHECK((in == std::deque<std::string>{"BGEN 3 64 1,2,3", "BDROP 5 77", "BSTOP 2", "BDROP 110 9", "BDROPX 11"}));
+        CHECK(ry::take_drops(in, 11).empty() && in.size() == 5);
+
+        // the stale same-length line (review): slot 11's old part of q tokens was already taken back (partial false)
+        // when its owner's BDROP 11 q still waits in the queue; a new read then parks a part of the same q tokens
+        // there.  Applied after the park (the main loop's order) it would drop the live part: so yield_arm /
+        // park_yield take it first, where it is a no-op, and the new part is kept
+        auto apply = [&](std::deque<std::string>& qq, int ys) {
+            for (const std::string& l : ry::take_drops(qq, ys)) {
+                ry::DropLine d;
+                if (ry::parse_drop(l.c_str(), d)) ry::drop_park(sl[(size_t) d.slot], d.at);
+            }
+        };
+        sl[11] = S{};
+        sl[11].cached = true;
+        sl[11].ids.assign((size_t) q, 5);                              // the old part, taken back: a cached prefix
+        std::deque<std::string> later = {"BDROP 11 " + std::to_string(q), "BGEN 4 64 1,2"};
+        S hazard;
+        paused(hazard, q);
+        CHECK(ry::drop_park(hazard, q));                               // (the hazard: a live part of the same length)
+        apply(later, 11);                                              // BYIELD 11 armed: the queued line goes first
+        CHECK(!sl[11].partial && later.size() == 1);
+        paused(sl[11], q);                                             // the new part
+        apply(later, 11);                                              // park_yield's pass: nothing left for 11
+        CHECK(sl[11].partial && ry::pin_slot(sl, 11, 2, n, ok) == 11); // the live part stays, its resume is exact
     }
 
     if (fails == 0) std::printf("read_yield_test: ok\n");

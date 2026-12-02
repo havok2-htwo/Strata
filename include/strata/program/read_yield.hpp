@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -124,6 +126,26 @@ inline bool drop_park(Slot& s, int64_t at) {
     s.partial_part_next.clear();
     s.partial_tail_saved = false;
     return true;
+}
+
+/// The BDROP lines for slot ys still waiting in the engine's input queue (generate.cpp's in_lines, the caller holds
+/// in_mu), taken out in their order; the other lines stay as they were.  A BYIELD is taken ahead of the queue (the
+/// reads' line scans), and the server sends a BDROP before it frees the slot, so every BDROP for ys queued when a
+/// BYIELD for ys is armed, or its part written, is for an older part: yield_arm and park_yield apply them first.
+/// Else one waiting there would be refused for the part it gives up, or - applied by the main loop after the new part
+/// is written - drop that one when it has the same length (chunk-aligned yields make that likelier than chance).
+inline std::vector<std::string> take_drops(std::deque<std::string>& q, int ys) {
+    std::vector<std::string> mine;
+    for (auto it = q.begin(); it != q.end();) {
+        DropLine d;
+        if (it->rfind("BDROP ", 0) == 0 && parse_drop(it->c_str(), d) && d.slot == ys) {
+            mine.push_back(std::move(*it));
+            it = q.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return mine;
 }
 
 /// The chunks a run over [a0, b0) reads (host model of the prompt path's loop: c0 = a0, a0 + C, ...).

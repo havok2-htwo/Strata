@@ -18524,22 +18524,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata trace: BDROP %d: nothing dropped (%s)\n", d.slot,
                              sl.active ? "decoding" : !was ? "no paused read" : "another length");
         };
-        // a BYIELD for slot ys taken ahead of the queue (the reads' line scans): a BDROP for ys the server sent before
-        // it still waits in the queue, so it goes first (else the BYIELD is refused for the part the BDROP gives up)
+        // a BYIELD for slot ys taken ahead of the queue (the reads' line scans): every BDROP for ys still queued is for
+        // an older part (the server sends it before it frees the slot), so it goes first - at the arm (else the BYIELD
+        // is refused for the part the BDROP gives up) and again before the part is written (else the main loop would
+        // apply it later, to the new part).  read_yield.hpp: take_drops
         auto drop_park_queued = [&](int ys) {
             std::vector<std::string> mine;
             {
                 std::lock_guard<std::mutex> lk(in_mu);
-                for (auto it = in_lines.begin(); it != in_lines.end();) {
-                    strata::program::read_yield::DropLine d;
-                    if (it->rfind("BDROP ", 0) == 0 && strata::program::read_yield::parse_drop(it->c_str(), d) &&
-                        d.slot == ys) {
-                        mine.push_back(std::move(*it));
-                        it = in_lines.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
+                mine = strata::program::read_yield::take_drops(in_lines, ys);
             }
             for (const std::string& l : mine) drop_park_line(l);
         };
@@ -20721,6 +20714,9 @@ int main(int argc, char** argv) {
             auto yield_arm = [&](int ys) {
                 std::string why;
                 bool final_no = true;
+                // BDROP lines for ys still queued behind this read go first (drop_park_queued): the server sends one
+                // before it frees the slot, so every one queued now is for an older part than this BYIELD's
+                if (ys >= 0 && ys < (int) bs.size()) drop_park_queued(ys);
                 if (ys < 0 || ys >= (int) bs.size()) why = "no such slot";
                 else if (!req_imgs.empty()) why = "a picture in the prompt";
                 else if (!strata::program::read_yield::slot_pad_safe(ys, yield_k))
@@ -20729,8 +20725,7 @@ int main(int argc, char** argv) {
                 else if (reread_to > 0) why = "STRATA_CKPT_REREAD";
                 else if (yield_lent()) why = "the prompt chunk follows a loan of cache slots";
                 else if (bs[(size_t) ys].active) { why = "the slot is decoding"; final_no = false; }
-                // (a BDROP for ys still queued behind this read goes first: drop_park_queued)
-                else if (ys != admit_slot && bs[(size_t) ys].partial && (drop_park_queued(ys), bs[(size_t) ys].partial)) {
+                else if (ys != admit_slot && bs[(size_t) ys].partial) {
                     why = "the slot holds another read that gave way";
                     final_no = false;
                 }
@@ -20771,6 +20766,10 @@ int main(int argc, char** argv) {
             // stopped), and a lane slot's drafter is known to hold cell q - 1 too.  false (`why`): not parked, the read
             // goes on from q
             auto park_yield = [&](int ys, int64_t q, std::string& why) -> bool {
+                // (again just before the new part is written: a BDROP for ys that came after the arm and before this,
+                // from the server, is for an older part too - applied later by the main loop, a stale one of the same
+                // length would drop this part)
+                if (ys >= 0 && ys < (int) bs.size()) drop_park_queued(ys);
                 if (ys < 0 || ys >= (int) bs.size() || bs[(size_t) ys].active ||
                     (ys != admit_slot && bs[(size_t) ys].partial) ||
                     !strata::program::read_yield::slot_pad_safe(ys, yield_k)) {
