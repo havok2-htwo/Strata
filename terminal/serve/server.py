@@ -544,20 +544,32 @@ YIELD_RETRY_S = _timeout_env("STRATA_YIELD_RETRY_S", 2.0) or 0.0
 # an admission happened to land in it (2026-11-30 .. 12-02: 1,059 refusals, 0 yields).  An admission into the slot
 # resets it, so a request that ran in it lifts the mark.
 YIELD_REFUSED_S = _timeout_env("STRATA_YIELD_REFUSED_S", 600.0) or 0.0
-# STRATA_READ_RR_Q=<tokens> (opt-in; unset or 0: off; needs STRATA_YIELD_SHORT and the engine's read_yield=1): two long
-# reads take turns instead of the second waiting for the whole first one.  The running read gives way (the same BYIELD
-# into a top-row park slot, resumed with yslot=) once it has read Q tokens in its current leg (counted from its first PP
-# line, so one chunk less) while another read waits with at least STRATA_READ_RR_MIN new tokens (default 32768; a read
-# paused by this rule always counts), it has STRATA_YIELD_MIN_LEFT left, and two slots are free (its park, the other's;
-# one with its park reserved already).  Each switch costs about 15 us per prefix token (the park copy and the give-back),
-# so Q is large: 16384-32768.  Its own budget, STRATA_READ_RR_MAX switches a request (default 16), beside
-# STRATA_YIELDS_MAX for the short ones.  The read it gave way for is the oldest long one waiting and has the next turn:
-# no other long one takes the control lines before it (a short one, at most STRATA_YIELD_SHORT new tokens, still goes
-# first; one that waited STRATA_ADMIT_MAX_WAIT_S, or that STRATA_ADMIT_SHORT_FIRST counts as short, is not held), and a
-# paused turn-taker does not hold back for another (the burst rule counts only the short ones that are not taking turns).
+# STRATA_READ_RR_Q=<tokens> (opt-in; unset or 0: off; needs STRATA_YIELD_SHORT and the engine's read_yield=1): two
+# long reads take turns instead of the second waiting for the whole first one.  The running read gives way (the same
+# BYIELD into a top-row park slot, resumed with yslot=) once it has read Q tokens in its current turn (counted from
+# the parked position a leg resumes at, a fresh read's from its first PP line; a leg overshoots Q by up to one PP
+# step; a give-way to a short request in between does not start a new turn) while another read waits with at least
+# STRATA_READ_RR_MIN new tokens (default 32768; a read paused by this rule counts while it has half
+# STRATA_READ_RR_MIN_LEFT left), it has STRATA_READ_RR_MIN_LEFT left itself (default Q/2, at least 1024; not
+# STRATA_YIELD_MIN_LEFT, which is 4 x STRATA_YIELD_SHORT), and the slots are free (its park and, on the solo path, the
+# slot it decodes in after; one for the other read unless it is a paused one, which holds its own). Its own budget,
+# STRATA_READ_RR_MAX switches a request (default 16), beside STRATA_YIELDS_MAX for the short ones; a paused turn-taker
+# is never a short request to give way to.  The next turn goes to the oldest long read waiting (a paused one since its
+# pause; one STRATA_ADMIT_SHORT_FIRST would not let go yet is passed over): no other long one takes the control lines
+# before it (a short one, at most STRATA_YIELD_SHORT new tokens, still goes first; one that waited
+# STRATA_ADMIT_MAX_WAIT_S, that STRATA_ADMIT_SHORT_FIRST counts as short, or that is STRATA_ADMIT_SHORT_FIRST's next
+# while the turn's read can not go, is not held), and a paused turn-taker does not hold back for another (the burst
+# rule counts only the short ones that are not taking turns).  With no turn given (a read ended), the paused
+# turn-takers go in the order they paused, and every rule is checked again once the lock is taken (it is no queue).
+# Each switch costs about 15 us per prefix token (the park copy and the give-back): with Q 16384-32768 the estimate is
+# 37-44 % of solo speed per read, under the 45-50 % aim (reading in place in the park slot would close it); measure
+# (w3 A/B, RR32 first) before relying on it.  A read cancelled while parked leaves the engine's partial in its park
+# slot until the engine drops it (STRATA_YIELD_REFUSED_S skips that slot meanwhile): more parks, more such slots.
+# When the rule would switch but finds no park slot or too few free slots, it says so once a request.
 READ_RR_Q = max(0, _int_env("STRATA_READ_RR_Q", 0))
 READ_RR_MIN = max(1, _int_env("STRATA_READ_RR_MIN", 32768))
 READ_RR_MAX = max(0, _int_env("STRATA_READ_RR_MAX", 16))
+READ_RR_MIN_LEFT = max(1, _int_env("STRATA_READ_RR_MIN_LEFT", max(1024, READ_RR_Q // 2)))
 # --batch with images, on an engine without per-slot M-RoPE tables (no INFO mrope_slots=1): how long an image request
 # waits for the slots before it to finish (it runs alone, and new requests wait behind it) before it gives up with a 503
 # the client can retry.  STRATA_IMAGE_WAIT_S (0 = no limit).
@@ -952,8 +964,8 @@ class WaitEntry(list):
     only our switches use, so they can not shadow one another: `total` (its length, /v1/load), `ids` (its tokens,
     STRATA_YIELD_SHORT), `held` (the cached new-token count, see StrataEngine._entry_new) and `unadmitted` (back from
     waiting for a slot: /v1/load counts it in `admitting` already), `rr` (a read paused by STRATA_READ_RR_Q: it takes
-    turns).  Compared by identity (`entry in wait_lens` never compares the prompts)."""
-    __slots__ = ("total", "ids", "held", "unadmitted", "rr")
+    turns), `after` (its after_epoch).  Compared by identity (`entry in wait_lens` never compares the prompts)."""
+    __slots__ = ("total", "ids", "held", "unadmitted", "rr", "after")
     __eq__ = object.__eq__
     __ne__ = object.__ne__
     __hash__ = object.__hash__
@@ -966,6 +978,7 @@ class WaitEntry(list):
         self.held = None
         self.unadmitted = bool(unadmitted)
         self.rr = bool(rr)
+        self.after = None       # (_take_control's after_epoch: a paused read goes once another took the lines)
 
     plen = property(lambda self: self[0])
     arrival = property(lambda self: self[1])
@@ -2251,6 +2264,7 @@ class StrataEngine:
                     getattr(cancel, "_strata_preslot", None) is None)
         entry = WaitEntry(plen, time.monotonic() if since is None else float(since), new, prompt, cancel,
                           total=total, ids=ids if YIELD_SHORT > 0 else None, unadmitted=unadmitted, rr=rr)
+        entry.after = after_epoch
 
         def may_go():                                   # (the caller holds slot_cv)
             go = (counted or quiet) and (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1)
@@ -2304,9 +2318,11 @@ class StrataEngine:
                     turn = may_go()
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if counted and new and ADMIT_SHORT_FIRST > 0:
+                    if counted and ((new and ADMIT_SHORT_FIRST > 0) or READ_RR_Q > 0):
                         with self.slot_cv:              # a shorter one came while this one waited in acquire()
-                            first = self._admit_next() is entry
+                            # (STRATA_READ_RR_Q: or a turn was given to another read, or a short one came that a
+                            # paused read waits for - the lock is no queue: every rule again)
+                            first = may_go() if READ_RR_Q > 0 else self._admit_next() is entry
                         if not first:
                             self.ctl.release()
                             with self.slot_cv:
@@ -2587,7 +2603,8 @@ class StrataEngine:
                 left = self._entry_new(own)
             if left < YIELD_MIN_LEFT:
                 return False
-            return any(self._entry_new(e) <= YIELD_SHORT for e in self.wait_lens)
+            return any(not getattr(e, "rr", False) and self._entry_new(e) <= YIELD_SHORT
+                       for e in self.wait_lens)   # (STRATA_READ_RR_Q: a paused turn-taker waits for its turn)
 
     def _short_waiting_besides(self, me) -> bool:
         """STRATA_YIELD_SHORT (the caller holds slot_cv): a request other than `me` waits with at most that many new
@@ -2598,48 +2615,75 @@ class StrataEngine:
                    for e in self.wait_lens)   # (STRATA_READ_RR_Q: a read taking turns is no burst to wait for)
 
     def _rr_long(self, e) -> bool:
-        """STRATA_READ_RR_Q (the caller holds slot_cv): a waiting entry that takes turns - paused by the rule, or with
-        at least STRATA_READ_RR_MIN new tokens."""
-        return getattr(e, "rr", False) or self._entry_new(e) >= READ_RR_MIN
+        """STRATA_READ_RR_Q (the caller holds slot_cv): a waiting entry that takes turns - one with at least
+        STRATA_READ_RR_MIN new tokens, or one paused by the rule while it has half STRATA_READ_RR_MIN_LEFT left (it
+        gave way with that much left, a step before it paused; with less, a switch for it costs more than it saves:
+        it goes on after the running read)."""
+        n = self._entry_new(e)
+        return n >= READ_RR_MIN or (getattr(e, "rr", False) and n >= READ_RR_MIN_LEFT // 2)
 
     def _rr_next(self):
-        """STRATA_READ_RR_Q (the caller holds slot_cv): the waiting read that has the next turn - of those that are not
-        short (more than STRATA_YIELD_SHORT new tokens, or taking turns) the one waiting longest (a paused one since its
-        pause), so a third read joins the turns; None: none waits."""
-        longs = [e for e in self.wait_lens if getattr(e, "rr", False) or self._entry_new(e) > YIELD_SHORT]
+        """STRATA_READ_RR_Q (the caller holds slot_cv): the waiting read that has the next turn - the long one
+        (_rr_long) waiting longest (a paused one since its pause), so a third read joins the turns; with none, the
+        oldest that is not short (more than STRATA_YIELD_SHORT new tokens, or taking turns).  A new one that
+        STRATA_ADMIT_SHORT_FIRST would not let go yet (it is not _admit_next) is passed over while another can have it.
+        None: none waits."""
+        longs = ([e for e in self.wait_lens if self._rr_long(e)] or
+                 [e for e in self.wait_lens if getattr(e, "rr", False) or self._entry_new(e) > YIELD_SHORT])
+        if longs and ADMIT_SHORT_FIRST > 0:
+            head = self._admit_next()
+            longs = [e for e in longs if not (len(e) > 2 and e[2]) or e is head] or longs
         return min(longs, key=lambda e: e[1]) if longs else None
 
-    def _rr_waiting(self, prompt: list[int] | None, read: int, parked: bool) -> int:
-        """STRATA_READ_RR_Q: the running read (`prompt`, `read` tokens read in its current leg; `parked`: its park slot
-        is reserved already) gives way to another long read - the new tokens of the one waiting longest, 0: not now.
-        Only with the STRATA_YIELD_SHORT machinery (park slot, yslot=), after Q tokens, with STRATA_YIELD_MIN_LEFT left
-        and a free slot for the park and one for the other read."""
+    def _rr_waiting(self, prompt: list[int] | None, read: int, own: int, progress=None) -> int:
+        """STRATA_READ_RR_Q: the running read (`prompt`, `read` tokens read in its current turn, `progress` its last
+        PP line (done, total); `own`: the free slots it needs itself - its park, and on the solo path the one it
+        decodes in after) gives way to another long read: the new tokens of the one that has the next turn; 0: not
+        now; < 0 (minus those): it would, but too few slots are free.  Only with the STRATA_YIELD_SHORT machinery
+        (park slot, yslot=), after Q tokens, with STRATA_READ_RR_MIN_LEFT left."""
         with self.slot_cv:
             if READ_RR_Q <= 0 or prompt is None or read < READ_RR_Q or not self._yield_row():
                 return 0
-            done, total = getattr(self, "progress", None) or (0, 0)
-            if total != len(prompt) or total - done < YIELD_MIN_LEFT:
-                return 0
-            if sum(1 for b in self.slot_busy if not b) < (1 if parked else 2):
+            done, total = progress or (0, 0)
+            if total != len(prompt) or total - done < READ_RR_MIN_LEFT:
                 return 0
             if not any(self._rr_long(e) for e in self.wait_lens):
                 return 0
             e = self._rr_next()
-            return max(1, self._entry_new(e)) if e is not None else 0
+            if e is None:
+                return 0
+            k = max(1, self._entry_new(e))
+            need = own + (0 if getattr(e, "rr", False) else 1)   # (a paused one holds the slot it decodes in)
+            return k if sum(1 for b in self.slot_busy if not b) >= need else -k
 
     def _rr_held_back(self, me) -> bool:
         """STRATA_READ_RR_Q (the caller holds slot_cv): `me` waits because a read was given the next turn (rr_turn) and
         is still waiting.  A short one (at most STRATA_YIELD_SHORT new tokens), one STRATA_ADMIT_SHORT_FIRST counts as
-        short, or one that waited STRATA_ADMIT_MAX_WAIT_S is not held (never for good)."""
+        short, or one that waited STRATA_ADMIT_MAX_WAIT_S is not held (never for good) - nor STRATA_ADMIT_SHORT_FIRST's
+        next while the turn's read can not go before it (a new one that is not its next, or a paused one waiting for a
+        burst of short ones that order holds back): the two rules would wait for each other with the engine idle.
+        With no turn given (the last read ended instead of giving way), the paused turn-takers still go in turn: one
+        waits for _rr_next when that is a paused one too."""
         turn = self.__dict__.get("rr_turn")
-        if turn is None or turn is me:
-            return False
-        if not any(e is turn for e in self.wait_lens):  # (it left: cancelled, or back to wait for a slot)
-            self.rr_turn = None
+        if turn is not None and not any(e is turn for e in self.wait_lens):   # (it left: cancelled, or back to wait
+            self.rr_turn = turn = None                                         # for a slot)
+        if turn is None:
+            if not getattr(me, "rr", False):
+                return False
+            turn = self._rr_next()
+            if turn is None or not getattr(turn, "rr", False):
+                return False
+            after = getattr(turn, "after", None)        # (not for one that may not go yet itself)
+            if after is not None and getattr(self, "ctl_epoch", 0) <= after and getattr(self, "waiting", 0) > 1:
+                return False
+        if turn is me:
             return False
         if ADMIT_MAX_WAIT_S > 0 and time.monotonic() - me[1] >= ADMIT_MAX_WAIT_S:
             return False
         if me[2] and ADMIT_SHORT_FIRST > 0 and me[0] <= ADMIT_SHORT_FIRST:
+            return False
+        if (me[2] and ADMIT_SHORT_FIRST > 0 and self._admit_next() is me and
+                (turn[2] or (YIELD_SHORT > 0 and self._short_waiting_besides(turn)))):
             return False
         return getattr(me, "rr", False) or self._entry_new(me) > YIELD_SHORT
 
@@ -2966,17 +3010,43 @@ class StrataEngine:
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused = 0, 0, 0
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
-        # STRATA_READ_RR_Q: turns given, the new tokens of the read the BYIELD out is for (0: a short one), and the
-        # leg's [progress line at its send, the count of its first PP line]
-        rr_yields, rr_k, leg = 0, 0, [None, None]
+        # STRATA_READ_RR_Q: turns given, the new tokens of the read the BYIELD out is for (0: a short one), said (no
+        # slot for a switch, once), and the leg's [progress line at its send, where it starts (the parked position;
+        # None: at its first PP line), read in this turn before it (legs that gave way to a short one), its last PP
+        # line (a request arriving sets self.progress to None meanwhile)]; leg_from: where the next leg starts
+        rr_yields, rr_k, rr_said, leg, leg_from, leg_carry = 0, 0, False, [None, None, 0, None], None, 0
 
-        def leg_read() -> int:          # STRATA_READ_RR_Q: tokens read in this leg (from its first PP line)
+        def leg_send():
+            nonlocal rr_k, leg_from, leg_carry
+            leg[:] = [self.progress, leg_from, leg_carry, None]
+            rr_k, leg_from, leg_carry = 0, None, 0
+
+        def leg_read():                 # STRATA_READ_RR_Q: -> (tokens read in this turn, its last PP line or None)
             p = self.progress
-            if p is None or p is leg[0]:
-                return 0
-            if leg[1] is None:
+            if p is not None and p is not leg[0]:
+                leg[3] = p
+            p = leg[3]
+            if p is None:
+                return leg[2], None
+            if leg[1] is None or leg[1] > p[0]:
                 leg[1] = p[0]
-            return p[0] - leg[1]
+            return leg[2] + p[0] - leg[1], p
+
+        def rr_check(own: int) -> int | None:
+            # STRATA_READ_RR_Q: the `why` of a switch (a long one's new tokens), None: not now
+            if READ_RR_Q <= 0 or rr_yields >= READ_RR_MAX:
+                return None
+            n, p = leg_read()
+            w = self._rr_waiting(prompt, n, own, p)
+            if w < 0:
+                rr_note(f"only {sum(1 for b in self.slot_busy if not b)} free slots")
+            return w if w > 0 else None
+
+        def rr_note(why: str):
+            nonlocal rr_said
+            if not rr_said:
+                rr_said = True
+                print(f"[strata] read round-robin: a long read waits, but this one can not give way ({why})", flush=True)
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
@@ -3011,7 +3081,7 @@ class StrataEngine:
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
-                    leg[:], rr_k = [self.progress, None], 0
+                    leg_send()
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -3046,8 +3116,8 @@ class StrataEngine:
                         if reserved is None and not out and not embeddings and not no_yield:
                             if yields < self.YIELDS_MAX and self._shorter_waiting(rank if by_new else len(prompt), prompt):
                                 why = 0
-                            elif READ_RR_Q > 0 and rr_yields < READ_RR_MAX:
-                                why = self._rr_waiting(prompt, leg_read(), False) or None
+                            else:                       # (its park, and the slot it decodes in after it: k > 1)
+                                why = rr_check(2 if self._yield_row() > 1 else 1)
                         if why is not None:
                             with self.slot_cv:          # the slot the part read will wait in
                                 # (STRATA_YIELD_SHORT: a free slot the engine can keep it in; the request decodes in
@@ -3060,6 +3130,8 @@ class StrataEngine:
                             if reserved is not None:
                                 asked_at, rr_k = time.monotonic(), why
                                 self._send_for(born, f"BYIELD {reserved}")
+                            elif why:
+                                rr_note("no park slot free")
                     for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
                                            want_lp=want_lp, lines_q=lines_q):
                         while pending:
@@ -3171,9 +3243,14 @@ class StrataEngine:
                                 self.rr_turn = self._rr_next()
                                 k = self._entry_new(self.rr_turn) if self.rr_turn is not None else rr_k
                             print(f"[strata] read round-robin: gave way at {at:,} of {len(prompt):,} tokens for a "
-                                  f"waiting read of {k:,} new tokens", flush=True)
-                        else:
-                            yields += 1
+                                  f"waiting read of {k:,} new tokens" +
+                                  (f" (the one that asked: {rr_k:,})" if k != rr_k else ""), flush=True)
+                        else:                               # (a short one: STRATA_READ_RR_Q's turn goes on after it,
+                            yields += 1                     # and a read taking turns keeps its place among them)
+                            leg_carry = (0 if READ_RR_Q <= 0 else leg_read()[0] if leg[1] is None else
+                                         leg[2] + max(0, at - leg[1]))
+                            rr = READ_RR_Q > 0 and rr_yields > 0
+                        leg_from = at                       # (the next leg reads on from the parked position)
                         rr_k = 0
                         self.ctl.release()
                         holding = False
@@ -3214,7 +3291,7 @@ class StrataEngine:
                     if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
                         self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
                     adm_from = len(out)                     # (the admission's own token comes after these)
-                    leg[:], rr_k = [self.progress, None], 0
+                    leg_send()
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
                     admitted()
@@ -3240,9 +3317,8 @@ class StrataEngine:
                         if asked is None and not embeddings and not no_yield:
                             if yields < self.YIELDS_MAX and self._shorter_waiting(rank if by_new else len(prompt), prompt):
                                 why = 0
-                            elif READ_RR_Q > 0 and rr_yields < READ_RR_MAX:
-                                why = self._rr_waiting(prompt, leg_read(),
-                                                       park is not None or self._yield_slot_ok(slot)) or None
+                            else:                   # (its park, unless reserved already or its own slot keeps it)
+                                why = rr_check(0 if park is not None or self._yield_slot_ok(slot) else 1)
                         if why is not None:
                             target = slot
                             if self._yield_row():
@@ -3253,6 +3329,8 @@ class StrataEngine:
                                         self.slot_claims.add(target)
                                         park, park_gen = target, born
                             if target is None:
+                                if why:
+                                    rr_note("no park slot free")
                                 return              # (no slot to keep it in now: asked at a later line)
                             self._send_for(born, f"BYIELD {target}")
                             asked, rr_k = target, why

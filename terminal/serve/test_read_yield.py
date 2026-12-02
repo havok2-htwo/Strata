@@ -358,6 +358,7 @@ class RoundRobinRules(unittest.TestCase):
     def setUp(self):
         for p in (mock.patch.object(server, "YIELD_SHORT", 2048), mock.patch.object(server, "YIELD_MIN_LEFT", 8192),
                   mock.patch.object(server, "READ_RR_Q", 16384), mock.patch.object(server, "READ_RR_MIN", 32768),
+                  mock.patch.object(server, "READ_RR_MIN_LEFT", 8192),
                   mock.patch.object(server, "ADMIT_MAX_WAIT_S", 45.0), mock.patch.object(server, "ADMIT_SHORT_FIRST", 0)):
             p.start()
             self.addCleanup(p.stop)
@@ -367,32 +368,63 @@ class RoundRobinRules(unittest.TestCase):
         run = list(range(160000))
         other = W(120000, 0.0, True, total=120000, ids=list(range(7, 120007)))
         e.wait_lens = [other]
-        e.progress = (40000, 160000)
-        self.assertEqual(e._rr_waiting(run, 16384, False), 120000)      # a quantum read, a long one waits
-        self.assertEqual(e._rr_waiting(run, 16383, False), 0)           # not a whole quantum yet
-        self.assertEqual(e._rr_waiting(None, 20000, False), 0)
-        e.progress = (155000, 160000)
-        self.assertEqual(e._rr_waiting(run, 20000, False), 0)           # under STRATA_YIELD_MIN_LEFT left
-        e.progress = (40000, 99999)
-        self.assertEqual(e._rr_waiting(run, 20000, False), 0)           # another read's progress line
-        e.progress = (40000, 160000)
+        at = (40000, 160000)
+        self.assertEqual(e._rr_waiting(run, 16384, 1, at), 120000)      # a quantum read, a long one waits
+        self.assertEqual(e._rr_waiting(run, 16383, 1, at), 0)           # not a whole quantum yet
+        self.assertEqual(e._rr_waiting(None, 20000, 1, at), 0)
+        self.assertEqual(e._rr_waiting(run, 20000, 1, None), 0)         # no PP line of its own yet
+        self.assertEqual(e._rr_waiting(run, 20000, 1, (155000, 160000)), 0)   # under STRATA_READ_RR_MIN_LEFT left
+        self.assertEqual(e._rr_waiting(run, 20000, 1, (40000, 99999)), 0)     # another read's progress line
         e.wait_lens = [W(20000, 0.0, True, total=20000, ids=list(range(7, 20007)))]
-        self.assertEqual(e._rr_waiting(run, 20000, False), 0)           # under STRATA_READ_RR_MIN: not a turn-taker
+        self.assertEqual(e._rr_waiting(run, 20000, 1, at), 0)           # under STRATA_READ_RR_MIN: not a turn-taker
         paused = W(20000, 0.0, False, ids=list(range(7, 20007)), rr=True)
         e.wait_lens = [paused]
-        self.assertEqual(e._rr_waiting(run, 20000, False), 20000)       # ... unless it is taking turns already
+        self.assertEqual(e._rr_waiting(run, 20000, 1, at), 20000)       # ... unless it is taking turns already
+        paused.ids = list(range(7, 4107))
+        paused.held = None
+        self.assertEqual(e._rr_waiting(run, 20000, 1, at), 4100)        # ... while it has half STRATA_READ_RR_MIN_LEFT
+        paused.ids = list(range(7, 4007))
+        paused.held = None
+        self.assertEqual(e._rr_waiting(run, 20000, 1, at), 0)           # ... left
         e.wait_lens = [other]
         e.slot_busy = [True] * 12
         e.slot_busy[4] = False
-        self.assertEqual(e._rr_waiting(run, 20000, False), 0)           # one free slot: none for the park and the other
-        self.assertEqual(e._rr_waiting(run, 20000, True), 120000)       # its park is reserved already
+        self.assertEqual(e._rr_waiting(run, 20000, 1, at), -120000)     # one free slot: none for the park and the other
+        self.assertEqual(e._rr_waiting(run, 20000, 0, at), 120000)      # its park is reserved already
+        e.slot_busy[7] = False
+        self.assertEqual(e._rr_waiting(run, 20000, 2, at), -120000)     # solo: park, its own slot after, the other's
+        paused.ids = list(range(7, 20007))
+        paused.held = None
+        e.wait_lens = [paused]
+        self.assertEqual(e._rr_waiting(run, 20000, 2, at), 20000)       # a paused one holds its own slot already
         e.slot_busy = [False] * 12
+        e.wait_lens = [other]
         with mock.patch.object(server, "READ_RR_Q", 0):
-            self.assertEqual(e._rr_waiting(run, 20000, False), 0)       # unset: off
+            self.assertEqual(e._rr_waiting(run, 20000, 1, at), 0)       # unset: off
         with mock.patch.object(server, "YIELD_SHORT", 0):
-            self.assertEqual(e._rr_waiting(run, 20000, False), 0)       # no park machinery: off
+            self.assertEqual(e._rr_waiting(run, 20000, 1, at), 0)       # no park machinery: off
         e.info = {}
-        self.assertEqual(e._rr_waiting(run, 20000, False), 0)           # an engine without read_yield=1
+        self.assertEqual(e._rr_waiting(run, 20000, 1, at), 0)           # an engine without read_yield=1
+
+    def test_a_large_yield_short_does_not_turn_it_off(self):
+        """Review: STRATA_YIELD_SHORT=32768 makes STRATA_YIELD_MIN_LEFT 131072 - the rule has its own minimum, and a
+        paused turn-taker with at most STRATA_YIELD_SHORT left is no short request to give way to (that would spend
+        STRATA_YIELDS_MAX and skip the quantum)."""
+        e = engine(12, {"read_yield": 1, "yield_row": 3}, gs=3)
+        run = list(range(120000))
+        with mock.patch.object(server, "YIELD_SHORT", 32768), mock.patch.object(server, "YIELD_MIN_LEFT", 131072):
+            e.wait_lens = [W(160000, 0.0, True, total=160000, ids=list(range(7, 160007)))]
+            self.assertEqual(e._rr_waiting(run, 16384, 1, (30000, 120000)), 160000)    # 90,000 left: it switches
+            paused = W(160000, 0.0, False, ids=list(range(7, 160007)), rr=True)
+            e.slot_held[2] = list(range(7, 140007))                                     # 20,000 of it left
+            e.wait_lens = [paused]
+            e.progress = (30000, 120000)
+            self.assertFalse(e._shorter_waiting(120000, run))
+            self.assertEqual(e._rr_waiting(run, 16384, 1, (30000, 120000)), 20000)
+            paused.rr = False                                                           # paused for a short one
+            paused.held = None
+            with mock.patch.object(server, "YIELD_MIN_LEFT", 8192):
+                self.assertTrue(e._shorter_waiting(120000, run))                         # (as before)
 
     def test_the_oldest_long_one_has_the_next_turn(self):
         e = engine(12, {"read_yield": 1, "yield_row": 3}, gs=3)
@@ -420,6 +452,61 @@ class RoundRobinRules(unittest.TestCase):
             self.assertFalse(e._rr_held_back(c))
             self.assertIsNone(e.rr_turn)
 
+    def test_the_turn_goes_to_a_long_one_before_an_older_medium_one(self):
+        e = engine(12, {"read_yield": 1, "yield_row": 3}, gs=3)
+        now = time.monotonic()
+        m = W(9000, now - 5.0, True, total=9000, ids=list(range(9, 9009)))          # medium: neither short nor long
+        b = W(160000, now - 1.0, True, total=160000, ids=list(range(7, 160007)))
+        e.wait_lens = [m, b]
+        with e.slot_cv:
+            self.assertIs(e._rr_next(), b)
+            e.wait_lens = [m]
+            self.assertIs(e._rr_next(), m)                # (with no long one: the oldest that is not short)
+
+    def test_no_stall_with_admit_short_first(self):
+        """Review: rr_turn and STRATA_ADMIT_SHORT_FIRST's order must not wait for each other.  D (new, older, long by
+        both) is STRATA_ADMIT_SHORT_FIRST's next, B (new) was given the turn: B can not go before D, so D is not held."""
+        e = engine(12, {"read_yield": 1, "yield_row": 3}, gs=3)
+        now = time.monotonic()
+        d = W(90000, now - 3.0, True, total=90000, ids=list(range(11, 90011)))
+        b = W(160000, now - 1.0, True, total=160000, ids=list(range(7, 160007)))
+        c = W(100000, now - 0.5, True, total=100000, ids=list(range(13, 100013)))
+        e.wait_lens = [b, c, d]
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 8192), e.slot_cv:
+            self.assertIs(e._rr_next(), d)                # the turn goes to one that may go (_admit_next)
+            e.rr_turn = b                                 # (a turn given before D became long, or came back)
+            self.assertIs(e._admit_next(), d)
+            self.assertFalse(e._rr_held_back(d))          # the head of the order goes: no idle engine
+            self.assertTrue(e._rr_held_back(c))           # another long one still waits
+            # a paused turn-taker waiting for a short one STRATA_ADMIT_SHORT_FIRST holds behind D (its estimate long)
+            a = W(160000, now - 0.2, False, ids=list(range(160000)), rr=True)
+            s = W(20000, now - 0.1, True, total=20000, ids=list(range(17, 317)))  # 300 new by what slots hold
+            e.wait_lens = [a, s, d]
+            e.rr_turn = a
+            self.assertIs(e._admit_next(), d)
+            self.assertTrue(e._short_waiting_besides(a))
+            self.assertFalse(e._rr_held_back(d))
+            e.wait_lens = [a, d]
+            self.assertTrue(e._rr_held_back(d))           # nothing holds A: D waits for it
+
+    def test_paused_turn_takers_go_in_turn_with_no_turn_given(self):
+        """The last read ended instead of giving way (no rr_turn): of the paused turn-takers, the one paused longest
+        goes first - unless it may not go yet itself (nobody took the lines since it paused)."""
+        e = engine(12, {"read_yield": 1, "yield_row": 3}, gs=3)
+        now = time.monotonic()
+        a = W(160000, now - 3.0, False, ids=list(range(160000)), rr=True)
+        b = W(150000, now - 1.0, False, ids=list(range(3, 150003)), rr=True)
+        n = W(90000, now - 0.5, True, total=90000, ids=list(range(9, 90009)))
+        e.wait_lens = [b, n, a]
+        e.ctl_epoch, e.waiting = 7, 3
+        a.after = b.after = 5
+        with e.slot_cv:
+            self.assertTrue(e._rr_held_back(b))
+            self.assertFalse(e._rr_held_back(a))
+            self.assertFalse(e._rr_held_back(n))          # a new one is not held without a turn given (as before)
+            a.after = 7                                   # A waits for the lines to change hands first
+            self.assertFalse(e._rr_held_back(b))
+
     def test_a_turn_taker_is_no_burst(self):
         """The burst rule (a paused read lets every short request go first) does not count a paused turn-taker: two
         reads taking turns with little left each would wait for each other."""
@@ -441,7 +528,7 @@ class RoundRobinRules(unittest.TestCase):
         with mock.patch.object(server, "READ_RR_Q", 0):
             e.wait_lens = [W(120000, 0.0, True, total=120000, ids=list(range(7, 120007)))]
             e.progress = (40000, 160000)
-            self.assertEqual(e._rr_waiting(list(range(160000)), 100000, False), 0)
+            self.assertEqual(e._rr_waiting(list(range(160000)), 100000, 1, (40000, 160000)), 0)
             self.assertFalse(W(1, 0.0).rr)
 
 
@@ -463,7 +550,8 @@ FAKE_RR = FAKE_YIELD.replace(
 
 class RoundRobinService(FakeEngineCase):
     """STRATA_READ_RR_Q over HTTP with the fake engine: two long reads take turns (both are read before either is
-    answered), the replies are the same; unset: the second waits for the whole first one, as before."""
+    answered), each leg goes on where the last one gave way, the replies are the same; unset: the second waits for
+    the whole first one, as before."""
 
     def start(self, slots, *a, **kw):
         with mock.patch("serve.test_parallel.FAKE_BATCH", FAKE_RR):
@@ -472,21 +560,48 @@ class RoundRobinService(FakeEngineCase):
     def setUp(self):
         self.assertIn("parked[given[0]]", FAKE_RR)
         self.assertIn("start + CH", FAKE_RR)
+        self.said = []
+        real_print = print
+
+        def note(*a, **kw):
+            self.said.append(" ".join(str(x) for x in a))
+            real_print(*a, **kw)
         patches = [mock.patch.object(server, "YIELD_SHORT", 200), mock.patch.object(server, "YIELD_MIN_LEFT", 256),
                    mock.patch.object(server, "YIELD_RETRY_S", 0.05), mock.patch.object(server, "READ_RR_MIN", 2000),
-                   mock.patch.object(server, "READ_RR_MAX", 16)]
+                   mock.patch.object(server, "READ_RR_MIN_LEFT", 256), mock.patch.object(server, "READ_RR_MAX", 16),
+                   mock.patch.object(server, "print", note, create=True)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
 
     def legs(self):
-        """the long reads' GEN / BGEN lines in order: [(prompt length, slot, yslot)]"""
+        """the long reads' GEN / BGEN lines in order: [(prompt length, slot, yslot, [where it gave way])]"""
         out = []
         for x in self.log.read_text().splitlines():
             f = x.split()
             if f[0] in ("GEN", "BGEN") and int(f[2]) > 2500:
-                out.append((int(f[2]), f[1], f[-1] if f[-1].startswith("yslot=") else None))
+                out.append((int(f[2]), f[1], f[-1] if f[-1].startswith("yslot=") else None, []))
+            elif f[0] == "YIELD" and out:
+                out[-1][3].append(int(f[2]))
         return out
+
+    def check_legs(self, legs, shorts=0):
+        """each read's legs go on where the last one gave way (the positions rise) and the journal says each switch
+        (`shorts`: at most that many gave way to a short request instead)"""
+        by = {}
+        for n, _, _, gave in legs:
+            by.setdefault(n, []).extend(gave)
+        for n, at in by.items():
+            self.assertTrue(all(x < y for x, y in zip(at, at[1:])) and all(0 < x < n for x in at), (n, at))
+        said = [x for x in self.said if "read round-robin: gave way at" in x]
+        every = [x for x in self.said if "read yield: gave way at" in x]           # (each give-way, either kind)
+        total = sum(len(v) for v in by.values())
+        self.assertEqual(len(every), total, (every, legs))
+        self.assertTrue(total - shorts <= len(said) <= total, (said, legs))
+        for x in said:
+            m = x.split("gave way at ")[1].split()
+            self.assertIn(int(m[2].replace(",", "")), by, x)       # "N of M tokens": M is one of the reads
+            self.assertIn(int(m[0].replace(",", "")), by[int(m[2].replace(",", ""))], x)
 
     def two_long(self):
         self.start(6, says_groups=2, more=["--read-yield", "3"])
@@ -503,10 +618,10 @@ class RoundRobinService(FakeEngineCase):
     def test_two_long_reads_take_turns(self):
         with mock.patch.object(server, "READ_RR_Q", 640):
             legs, log = self.two_long()
-        lens = sorted({n for n, _, _ in legs})
+        lens = sorted({n for n, _, _, _ in legs})
         self.assertEqual(len(lens), 2, legs)
         a_n, b_n = (legs[0][0], lens[1] if legs[0][0] == lens[0] else lens[0])
-        order = [n for n, _, _ in legs]
+        order = [n for n, _, _, _ in legs]
         # both are read before either is answered: the second one's first leg comes before the first one's last
         self.assertLess(order.index(b_n), len(order) - 1 - order[::-1].index(a_n), order)
         self.assertGreaterEqual(order.count(a_n), 2, order)
@@ -515,16 +630,102 @@ class RoundRobinService(FakeEngineCase):
         self.assertTrue(all(x != y for x, y in zip(order, order[1:])), order)
         yields = [x.split() for x in log if x.startswith("YIELD ")]
         self.assertTrue(yields and all(int(y[1]) % 3 == 2 for y in yields), log)    # parked in top rows only
-        self.assertTrue(all(ys is not None for n, _, ys in legs[2:]), legs)          # resumed with yslot=
+        self.assertTrue(all(ys is not None for _, _, ys, _ in legs[2:]), legs)       # resumed with yslot=
+        self.check_legs(legs)
         self.assertIsNone(self.engine.__dict__.get("rr_turn"))
+
+    def test_three_long_reads_take_turns_oldest_first(self):
+        """Review: a third long read joins the turns and does not take one owed to a paused read - a read that
+        resumes is always the one paused longest."""
+        self.start(9, says_groups=3, more=["--read-yield", "3"])
+        qs = ["long " * 600, "lung " * 740, "lang " * 680]
+        done = {}
+
+        def go(t):
+            try:
+                done[t] = self.chat(t, max_tokens=16)["choices"][0]["message"]["content"]
+            except Exception as e:      # (said in the assertion below)
+                done[t] = repr(e)
+        with mock.patch.object(server, "READ_RR_Q", 640):
+            th = []
+            for q in qs:
+                th.append(threading.Thread(target=go, args=(q,)))
+                th[-1].start()
+                time.sleep(0.25)
+            for t in th:
+                t.join(60)
+        self.assertEqual([done.get(q) for q in qs], ["ok, done."] * 3, done)
+        time.sleep(0.2)
+        self.assertFalse(any(self.engine.slot_busy))
+        legs = self.legs()
+        self.assertEqual(len({n for n, _, _, _ in legs}), 3, legs)
+        paused = []                     # the reads paused, in the order they paused
+        for n, _, ys, gave in legs:
+            if n in paused:
+                self.assertEqual(paused[0], n, (legs, paused))       # the one paused longest goes on first
+                paused.remove(n)
+            if gave:
+                paused.append(n)
+        self.check_legs(legs)
+        self.assertIsNone(self.engine.__dict__.get("rr_turn"))
+
+    def test_a_short_request_goes_first_during_the_turns(self):
+        """A short request that comes while two long reads take turns is answered before either of them, and the
+        turns go on (the read that gave way to it keeps its place)."""
+        self.start(6, says_groups=2, more=["--read-yield", "3"])
+        qs = ["long " * 600, "lung " * 740]
+        done = {}
+
+        def go(t):
+            try:
+                r = self.chat(t, max_tokens=16)
+                done[t] = (r["choices"][0]["message"]["content"], time.time())
+            except Exception as e:      # (said in the assertion below)
+                done[t] = (repr(e), time.time())
+        with mock.patch.object(server, "READ_RR_Q", 640):
+            th = []
+            for q, wait in zip(qs + ["short"], (0.2, 0.6, 0)):
+                th.append(threading.Thread(target=go, args=(q,)))
+                th[-1].start()
+                time.sleep(wait)
+            for t in th:
+                t.join(60)
+        for q in qs + ["short"]:
+            self.assertEqual(done[q][0], "ok, done.", done)
+        self.assertLess(done["short"][1], min(done[q][1] for q in qs), done)
+        time.sleep(0.2)
+        self.assertFalse(any(self.engine.slot_busy))
+        legs = self.legs()
+        order = [n for n, _, _, _ in legs]
+        self.assertGreaterEqual(min(order.count(n) for n in set(order)), 2, order)
+        self.check_legs(legs, shorts=1)
+        # the read that gave way to it did not run again before it: the short one's admission is the next leg
+        log = self.log.read_text().splitlines()
+        firsts = [i for i, x in enumerate(log) if x.split()[0] in ("GEN", "BGEN") and int(x.split()[2]) < 2500]
+        self.assertTrue(firsts, log)
+        before = [x for x in log[:firsts[0]] if x.split()[0] in ("GEN", "BGEN", "YIELD")]
+        self.assertEqual(before[-1].split()[0], "YIELD", log)
 
     def test_unset_the_second_waits_for_the_first(self):
         with mock.patch.object(server, "READ_RR_Q", 0):
             legs, log = self.two_long()
-        order = [n for n, _, _ in legs]
+        order = [n for n, _, _, _ in legs]
         self.assertEqual(order.count(max(order)), 1, legs)                          # the second: one read ...
         self.assertEqual(order[-1], max(order), legs)                               # ... after the whole first one
         self.assertFalse(any(x.startswith("YIELD") for x in log), log)
+        self.assertFalse(any("round-robin" in x for x in self.said), self.said)
+
+
+class RoundRobinAdmitService(RoundRobinService):
+    """RoundRobinService's turns again with STRATA_ADMIT_BY_NEW=1 and STRATA_ADMIT_SHORT_FIRST under the prompts'
+    sizes (the long-class order of _admit_next beside the turn)."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(server, "ADMIT_BY_NEW", True), mock.patch.object(server, "ADMIT_SHORT_FIRST", 1000),
+                  mock.patch.object(server, "ADMIT_MAX_WAIT_S", 45.0)):
+            p.start()
+            self.addCleanup(p.stop)
 
 
 for _name in dir(ParallelService):   # (its own tests run in test_parallel)
