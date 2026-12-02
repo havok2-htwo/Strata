@@ -351,6 +351,243 @@ class YieldAdmitService(YieldService):
         self.assertIsNotNone(self.engine.__dict__.get("admit_est"))
 
 
+# BDROP (INFO drop_park=1): the fake engine with --drop-park says it and answers BDROP <slot> <tokens> (log: BDROP <slot>
+# <tokens> dropped|kept); --model-parts keeps the engine's BSlot::partial rule - a slot holding a part a read left there
+# refuses a BYIELD from another read (YIELDNO later) until an admission there (BGEN <slot>), a resume naming it
+# (yslot=) or a BDROP of that length; --yield-pause S waits S seconds between taking a BYIELD and its YIELDED line
+FAKE_DROP = FAKE_YIELD.replace(
+    "refused_once = []",
+    "refused_once = []\n"
+    'DROPP = "--drop-park" in args\n'
+    'MODEL = "--model-parts" in args\n'
+    'PAUSE = float(args[args.index("--yield-pause") + 1]) if "--yield-pause" in args else 0.0\n'
+    "parts = {}").replace(
+    '(f" read_yield=1 yield_row={RY}" if RY else ""), flush=True)',
+    '(f" read_yield=1 yield_row={RY}" if RY else "") + (" drop_park=1" if DROPP else ""), flush=True)').replace(
+    """    if line.startswith("BYIELD "):
+        continue""",
+    """    if DROPP and line.startswith("BDROP "):
+        f = line.split()
+        b, q = int(f[1]), int(f[2]) if len(f) > 2 else -1
+        hit = b in parts and b not in active and (q < 0 or parts[b] == q)
+        if hit:
+            del parts[b]
+        if log:
+            log.write(f"BDROP {b} {q} {'dropped' if hit else 'kept'}\\n"); log.flush()
+        continue
+    if line.startswith("BYIELD "):
+        continue""").replace(
+    """        pb = bytes(int(x) & 255 for x in ids)
+        mark = """,
+    """        if MODEL:                             # an admission resets its slot; a resume takes its part back
+            if slot is not None:
+                parts.pop(slot, None)
+            for x in f:
+                if x.startswith("yslot="):
+                    parts.pop(int(x[6:]), None)
+        pb = bytes(int(x) & 255 for x in ids)
+        mark = """).replace(
+    "if RY and (ys % RY != RY - 1 or (NOFIRST and not refused_once)):",
+    "if RY and (ys % RY != RY - 1 or (NOFIRST and not refused_once) or (MODEL and ys in parts and ys != slot)):").replace(
+    """        if given:
+            if log:
+                log.write(f"YIELD {given[0]} {given[1]}\\n"); log.flush()
+""",
+    """        if given:
+            if log:
+                log.write(f"YIELD {given[0]} {given[1]}\\n"); log.flush()
+            if PAUSE:
+                time.sleep(PAUSE)
+            if MODEL:
+                parts[given[0]] = given[1]
+""")
+
+
+class DropParkService(FakeEngineCase):
+    """BDROP: a read that gave way and whose request then ended without going on from its part (a cancel, a client that
+    left, an error) gives the part up, so the slot takes a BYIELD again (production 2026-11-30: slot 11 refused 1,059
+    of them).  An engine without INFO drop_park=1 never gets the line."""
+
+    def start(self, slots, *a, **kw):
+        with mock.patch("serve.test_parallel.FAKE_BATCH", FAKE_DROP):
+            super().start(slots, *a, **kw)
+
+    def setUp(self):
+        for x in ("drop_park=1", "BDROP", "MODEL and ys in parts", "PAUSE", "parts.pop(slot"):
+            self.assertIn(x, FAKE_DROP)
+        patches = [mock.patch.object(server, "YIELD_SHORT", 200), mock.patch.object(server, "YIELD_MIN_LEFT", 256),
+                   mock.patch.object(server, "YIELD_RETRY_S", 0.05)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def lines(self, prefix):
+        return [x.split() for x in self.log.read_text().splitlines() if x.startswith(prefix)] if self.log.exists() else []
+
+    def wait_for(self, prefix, timeout=20.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            got = self.lines(prefix)
+            if got:
+                return got
+            time.sleep(0.01)
+        self.fail(f"no {prefix!r} line: {self.log.read_text() if self.log.exists() else ''}")
+
+    def wait_free(self, timeout=10.0):
+        end = time.time() + timeout
+        while time.time() < end and any(self.engine.slot_busy):
+            time.sleep(0.02)
+        self.assertFalse(any(self.engine.slot_busy), self.engine.slot_busy)
+
+    def short_beside(self, delay=0.15):
+        out = {}
+
+        def go():
+            time.sleep(delay)
+            out["short"] = self.chat("short", max_tokens=16)["choices"][0]["message"]["content"]
+        t = threading.Thread(target=go)
+        t.start()
+        return t, out
+
+    def cancelled_after_yield(self, text="long " * 600):
+        """A long read gives way to a short one; its request is cancelled as it does (in the fake's --yield-pause:
+        before the YIELDED line is read, so it never goes on from the part) -> the YIELD line's (slot, tokens)."""
+        cancel, res = threading.Event(), {}
+
+        def long_one():
+            try:
+                res["out"] = list(self.engine.generate(list(text.encode()), 16, {}, cancel))
+            except Exception as e:          # (said in the assertion below)
+                res["err"] = e
+        a = threading.Thread(target=long_one)
+        a.start()
+        t, out = self.short_beside()
+        y = self.wait_for("YIELD ")[0]
+        cancel.set()
+        a.join(30)
+        t.join(30)
+        self.assertEqual(out.get("short"), "ok, done.", out)
+        self.assertNotIn("err", res)
+        self.wait_free()
+        return int(y[1]), int(y[2])
+
+    def again(self):
+        """The production case after the orphan: another long read gives way while a short one waits."""
+        long_q = "again " * 500
+        t, out = self.short_beside()
+        r = self.chat(long_q, max_tokens=16)["choices"][0]["message"]["content"]
+        t.join(30)
+        self.assertEqual(r, "ok, done.")
+        self.assertEqual(out.get("short"), "ok, done.", out)
+
+    def test_a_cancelled_paused_read_gives_its_park_up(self):
+        # 2 slots, k = 2: the only top row (slot 1) is the park; the retry's read gives way into it again
+        self.start(2, says_groups=1, more=["--read-yield", "2", "--drop-park", "--model-parts", "--yield-pause", "0.5"])
+        ys, q = self.cancelled_after_yield()
+        self.assertEqual(ys, 1)
+        self.assertIn(["BDROP", str(ys), str(q), "dropped"], self.lines("BDROP "))
+        self.assertNotIn(ys, self.engine._yield_refused())
+        self.again()
+        # the retry's read gave way into slot 1 again (the fake reads a resumed prompt from its start: it may again)
+        self.assertGreaterEqual(len(self.lines("YIELD ")), 2, self.log.read_text())
+        self.assertEqual(self.lines("YIELD ")[1][1], "1", self.log.read_text())
+        self.assertFalse(self.lines("YIELDNO"), self.log.read_text())
+
+    def test_an_old_engine_gets_no_bdrop(self):
+        # the same without INFO drop_park=1: no line (an old engine would answer ERR unknown), and the orphan stays:
+        # the next BYIELD into the slot is refused, as in production
+        self.start(2, says_groups=1, more=["--read-yield", "2", "--model-parts", "--yield-pause", "0.5"])
+        self.assertNotIn("drop_park", self.engine.info)
+        self.cancelled_after_yield()
+        self.assertFalse(self.lines("BDROP"), self.log.read_text())
+        self.again()
+        self.assertTrue(self.lines("YIELDNO 1"), self.log.read_text())
+
+    def test_a_client_that_leaves_before_the_yielded_line(self):
+        """Review: the client leaves (GeneratorExit through gen.close()) between the BYIELD and its YIELDED line: the
+        finally block's drain reads YIELDED, and the part left in the solo leg's reserved slot is given up."""
+        self.start(2, says_groups=1, more=["--read-yield", "2", "--drop-park", "--model-parts", "--yield-pause", "0.8"])
+        gen = self.engine.generate(list(("long " * 600).encode()), 16, {}, threading.Event())
+        t, out = self.short_beside()
+        closed = False
+        for _ in gen:
+            time.sleep(0.1)                 # (behind the PP lines: the YIELDED line is not read yet when it leaves)
+            if self.lines("YIELD "):
+                gen.close()
+                closed = True
+                break
+        self.assertTrue(closed, self.log.read_text())
+        t.join(30)
+        self.assertEqual(out.get("short"), "ok, done.", out)
+        y = self.lines("YIELD ")[0]
+        self.assertIn(["BDROP", y[1], y[2], "dropped"], self.lines("BDROP "))
+        self.wait_free()
+        self.again()
+        self.assertFalse(self.lines("YIELDNO"), self.log.read_text())
+
+    def test_a_client_that_leaves_an_admission_before_the_yielded_line(self):
+        """As above for a read admitted into a batch slot beside a decoding one (k = 2, 4 slots): the part waits in
+        `park` (a top row) or in its own slot when that is one."""
+        self.start(4, says_groups=2, more=["--read-yield", "2", "--drop-park", "--model-parts", "--yield-pause", "0.8"])
+        bg = threading.Thread(target=lambda: self.chat("LONGREPLY background", max_tokens=60))
+        bg.start()
+        time.sleep(0.05)
+        gen = self.engine.generate(list(("long " * 600).encode()), 16, {}, threading.Event())
+        t, out = self.short_beside()
+        for _ in gen:
+            time.sleep(0.1)
+            if self.lines("YIELD "):
+                gen.close()
+                break
+        t.join(30)
+        bg.join(30)
+        self.assertEqual(out.get("short"), "ok, done.", out)
+        self.assertTrue(self.lines("BGEN "), self.log.read_text())
+        y = self.lines("YIELD ")[0]
+        self.assertIn(["BDROP", y[1], y[2], "dropped"], self.lines("BDROP "))
+        self.wait_free()
+
+    def test_a_read_cancelled_after_giving_way_in_its_own_slot(self):
+        """Review: k = 1 (any slot keeps a part): a read admitted beside a decoding one gives way into its own slot and
+        is cancelled while paused - its own slot's part is given up too (not only `park`)."""
+        self.start(3, more=["--read-yield", "1", "--drop-park", "--model-parts", "--yield-pause", "0.5"])
+        bg = threading.Thread(target=lambda: self.chat("LONGREPLY background", max_tokens=60))
+        bg.start()
+        time.sleep(0.05)
+        ys, q = self.cancelled_after_yield()
+        bg.join(30)
+        admitted = [x for x in self.lines("BGEN ") if int(x[2]) > 2600]
+        self.assertTrue(admitted and admitted[0][1] == str(ys), self.log.read_text())   # (its own slot)
+        self.assertIn(["BDROP", str(ys), str(q), "dropped"], self.lines("BDROP "))
+
+    def test_a_solo_read_cancelled_after_giving_way_in_its_own_slot(self):
+        self.start(2, more=["--read-yield", "1", "--drop-park", "--model-parts", "--yield-pause", "0.5"])
+        ys, q = self.cancelled_after_yield()
+        self.assertIn(["BDROP", str(ys), str(q), "dropped"], self.lines("BDROP "))
+
+    def test_a_resumed_read_drops_nothing(self):
+        # the usual case: the part is taken back (BGEN yslot=), the end's BDROP finds nothing of it
+        self.start(4, says_groups=2, more=["--read-yield", "2", "--drop-park", "--model-parts"])
+        t, out = self.short_beside()
+        r = self.chat("long " * 600, max_tokens=16)["choices"][0]["message"]["content"]
+        t.join(30)
+        self.assertEqual((r, out.get("short")), ("ok, done.", "ok, done."))
+        self.assertTrue(self.lines("YIELD "), self.log.read_text())
+        drops = self.lines("BDROP ")
+        self.assertTrue(drops and all(d[3] == "kept" for d in drops), self.log.read_text())
+        self.assertFalse(self.lines("YIELDNO"), self.log.read_text())
+        self.wait_free()
+
+    def test_restart_forgets_drop_park(self):
+        e = engine(2, {"drop_park": 1, "mrope_slots": 1, "read_yield": 1})
+        e.spawn = ()
+        with mock.patch.object(StrataEngine, "close"), \
+                mock.patch.object(StrataEngine, "__init__", lambda self, *a: setattr(self, "info", {"read_yield": 1})):
+            e.restart(tries=1)
+        self.assertNotIn("drop_park", e.info)
+        self.assertNotIn("mrope_slots", e.info)
+
+
 class RoundRobinRules(unittest.TestCase):
     """STRATA_READ_RR_Q: when a running read gives way to another long one, which one has the next turn, and who
     waits for it."""

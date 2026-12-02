@@ -1562,6 +1562,7 @@ class StrataEngine:
         (PR #637)."""
         info = dict(self.info)
         info.pop("mrope_slots", None)            # the new engine says it again, or not (its slot tables may not fit)
+        info.pop("drop_park", None)              # (BDROP: an older binary behind the same command never says it)
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
@@ -2050,7 +2051,8 @@ class StrataEngine:
         f = (getattr(self, "_last_done", None) or "").split()
         return f[5] if len(f) > 5 else None
 
-    def _drain_control(self, until: str, timeout: float | None = None, born: int | None = None, lines_q=None):
+    def _drain_control(self, until: str, timeout: float | None = None, born: int | None = None, lines_q=None,
+                       yielded: list | None = None):
         """After a consumer left early: read the control lines up to the next `until` line (DONE or BADM) so the next
         request does not read this one's leftovers.  Returns that line (None: the engine ended or never answered).
         `born`: the engine process (self.gen) the request started on; once that one is gone there is nothing to
@@ -2058,7 +2060,9 @@ class StrataEngine:
         a request that had failed for the whole 300 s (#1012), or read the lines of the engine that replaced it.
         `timeout` (DRAIN_TIMEOUT_S) is a NO-PROGRESS limit: it counts from the last line the engine wrote, so an engine that
         is still talking (PP / T lines of a read or a decode it was told to stop but has not yet) is never given up on;
-        only one that says nothing for that long is."""
+        only one that says nothing for that long is.
+        `yielded`: a list the (slot, tokens) of a YIELDED line among them is appended to - a read that gave way (BYIELD)
+        before the request left still holds that part in the slot (generate_batched gives it up: BDROP)."""
         wait_s = self.DRAIN_TIMEOUT_S if timeout is None else timeout
         end = time.monotonic() + wait_s
         lines_q = self.lines if lines_q is None else lines_q
@@ -2072,6 +2076,10 @@ class StrataEngine:
             if line is None:
                 return None
             end = time.monotonic() + wait_s                  # any line is progress
+            if yielded is not None and line.startswith("YIELDED "):
+                f = line.split()
+                if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                    yielded.append((int(f[1]), int(f[2])))
             if line.startswith("DONE"):
                 self._parse_done(line)
             if line.startswith(until) or line.startswith("ERR"):
@@ -2991,17 +2999,36 @@ class StrataEngine:
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
         # STRATA_YIELD_SHORT: park - a slot reserved for this request's paused read (not the one it decodes in), on the
-        # engine process park_gen; yslot - the slot the next BGEN names as holding it; no_yield - YIELDNO final
-        park, park_gen, yslot, no_yield = None, None, None, False
+        # engine process park_gen; yslot - the slot the next BGEN names as holding it; no_yield - YIELDNO final;
+        # park_q - the tokens of the part the read last left in `park` (its YIELDED count; None: it left none there);
+        # own_part - (slot, tokens) of a part it left in its own admission slot (None: none, or a BGEN there since)
+        park, park_gen, yslot, no_yield, park_q, own_part = None, None, None, False, None, None
+        own_tid = threading.get_ident()                 # (_yielded is per thread: read it in `finally` only on this one)
+
+        def drop_part(b, q, b_gen):
+            # the engine still marks the part this read left in slot b as a paused read (BSlot::partial): a cancel, a
+            # client that left, or an end without going on from it leaves it there, and the engine refuses every later
+            # BYIELD into the slot.  BDROP (INFO drop_park=1) gives it up; it is sent before the slot is free here, so
+            # a BYIELD for it is always behind it on the pipe.  After a resume that took the part back it is a no-op
+            # (the engine drops only a paused part of exactly q tokens); an older engine never says drop_park, and
+            # gets no line.  Always before the slot is released (the caller's job)
+            if b is None or q is None or self.gen != b_gen or not (getattr(self, "info", None) or {}).get("drop_park"):
+                return
+            try:
+                self._send_for(b_gen, f"BDROP {b} {q}")
+                self._yield_refused().pop(b, None)          # (STRATA_YIELD_REFUSED_S: it takes a BYIELD again)
+            except Exception as ex:                          # (the engine went away meanwhile: nothing to drop)
+                print(f"[strata] read yield: BDROP {b} not sent ({type(ex).__name__}: {ex})", flush=True)
 
         def free_park():
-            nonlocal park
+            nonlocal park, park_q
             if park is not None and self.gen == park_gen:   # (after a restart the slot lists are the new engine's)
+                drop_part(park, park_q, park_gen)
                 with self.slot_cv:
                     self.slot_busy[park] = False
                     self.slot_claims.discard(park)
                     self.slot_cv.notify_all()
-            park = None
+            park, park_q = None, None
         pre = getattr(cancel, "_strata_preslot", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             slot, cancel._strata_preslot = pre, None
@@ -3154,9 +3181,11 @@ class StrataEngine:
                         # the usual slot, and its BGEN names the one that holds the part (yslot=)
                         yielded_legs.append(self.last)
                         park, park_gen, yslot, reserved = reserved, born, reserved, None
+                        park_q = self._yielded[1]           # (BDROP in free_park, unless it goes on from it)
                     elif self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
                         slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
+                        own_part = (slot, self._yielded[1])  # (BDROP at the end, unless its BGEN there goes on from it)
                     elif reserved is not None:              # it did not give way: the slot is free again
                         with self.slot_cv:
                             self.slot_busy[reserved] = False
@@ -3291,6 +3320,7 @@ class StrataEngine:
                     if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
                         self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
                     adm_from = len(out)                     # (the admission's own token comes after these)
+                    own_sent, own_part = own_part, None     # (and the part a read left there: taken back, or gone)
                     leg_send()
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
@@ -3367,6 +3397,8 @@ class StrataEngine:
                         self.slot_held[slot] = []
                         phase = "none"
                         self._ctl_erred = False
+                        if own_sent is not None:            # (it goes on in another slot: the part left here is given up)
+                            drop_part(own_sent[0], own_sent[1], born)
                         self._park_slot(slot)
                         slot = None
                         continue
@@ -3381,11 +3413,16 @@ class StrataEngine:
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if not cont:
                         self._raise_if_closed_under(self._done_finish(), cancel)   # #6055
+                    if not cont and self._yielded is not None and self._yielded[0] == slot:
+                        own_part = (slot, self._yielded[1])  # (BDROP at the end, unless its next BGEN there goes on from it)
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         yielded_legs.append(self.last)
                         yslot = None
                         free_park()
                         continue                            # gave way: again once the shorter request is in
+                    # the engine holds the part in `park`, cancelled or not (BDROP in free_park, unless it goes on from it)
+                    if not cont and self._yielded is not None and park is not None and self._yielded[0] == park:
+                        park_q = self._yielded[1]
                     if (not cont and self._yielded is not None and park is not None and self._yielded[0] == park and
                             not cancel.is_set()):
                         yielded_legs.append(self.last)
@@ -3469,6 +3506,10 @@ class StrataEngine:
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
             undrained = None                            # the line this request's exchange still owes, from an engine that runs
+            drained_yield = []                          # BDROP: a YIELDED among the lines drained here (the read gave way
+            #                                             to a BYIELD sent before the request left: the engine holds that part)
+            if threading.get_ident() == own_tid and self._yielded is not None:
+                drained_yield.append(self._yielded)     # (one the control lines read already, not yet gone on from)
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
                     phase = "none"                      # #1012: its engine is gone: nothing to stop or drain
@@ -3476,12 +3517,13 @@ class StrataEngine:
                     phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
                 if phase == "solo":
                     self._send_for(born, "STOP")
-                    if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
+                    if (self._drain_control("DONE", born=born, lines_q=lines_q, yielded=drained_yield) is None and
+                            self.gen == born and self.alive()):
                         undrained = "DONE"
                 elif phase == "admit":
                     if len(out) == adm_from:            # still reading the prompt (no admission token yet): abort the read
                         self._send_for(born, "STOP")
-                    line = self._drain_control("BADM", born=born, lines_q=lines_q)
+                    line = self._drain_control("BADM", born=born, lines_q=lines_q, yielded=drained_yield)
                     if line and line.startswith("BADM "):
                         admission_pending = line.split()[2:3] == ["1"]
                     if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
@@ -3538,6 +3580,16 @@ class StrataEngine:
                 # this generator at its last yield.
                 held[0] = (solo_leg[0] + out[solo_leg[1]:-1]) if len(out) > solo_leg[1] else []
                 used[0] = time.time()
+            if drained_yield and same and not handed:
+                # the request left (a client gone: GeneratorExit, an error) between its BYIELD and the YIELDED line: the
+                # engine parked the part in `reserved` (the solo leg), `park` or its own `slot`; nothing goes on from it
+                ys, yq = drained_yield[-1]
+                if reserved is not None and ys == reserved:
+                    drop_part(reserved, yq, born)
+                elif park is not None and ys == park:
+                    park_q = yq
+                elif slot is not None and ys == slot:
+                    own_part = (slot, yq)
             if reserved is not None and same and reserved < len(busy):
                 with self.slot_cv:
                     busy[reserved] = False
@@ -3545,6 +3597,8 @@ class StrataEngine:
                     self.slot_cv.notify_all()
             free_park()
             if slot is not None and same and not handed and slot < len(busy):
+                if own_part is not None and own_part[0] == slot:
+                    drop_part(slot, own_part[1], born)          # (before the slot is free here: as free_park)
                 live_slots[slot] = None
                 used[slot] = time.time()
                 self._yield_refused().pop(slot, None)  # (its admission reset the engine's slot: STRATA_YIELD_REFUSED_S)

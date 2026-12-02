@@ -390,9 +390,9 @@ class BatchOwnership(FakeEngines, unittest.TestCase):
         self.engine = self.engines[0]
         # 0.3 s instead of 300 s for the wait that ends an interrupted exchange (a wrapper that works on every version)
         orig = self.engine._drain_control
-        self.engine._drain_control = lambda until, timeout=None, born=None, lines_q=None: orig(
+        self.engine._drain_control = lambda until, timeout=None, born=None, lines_q=None, **kw: orig(
             until, timeout=0.3 if timeout is None else timeout, born=born,
-            **({} if lines_q is None else {"lines_q": lines_q}))
+            **({} if lines_q is None else {"lines_q": lines_q}), **kw)
         self.engine.QUARANTINE_S = 8.0
 
     def tearDown(self):
