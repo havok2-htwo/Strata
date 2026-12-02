@@ -244,29 +244,35 @@ class YieldByEst(unittest.TestCase):
         self.est = self.e.admit_est = AdmitEstimate(max_blocks=8192)
         self.est.gen = 1
         for p in (mock.patch.object(server, "YIELD_SHORT", 8192), mock.patch.object(server, "YIELD_MIN_LEFT", 8192),
-                  mock.patch.object(server, "ADMIT_BY_NEW", True), mock.patch.object(server, "YIELD_BY_EST", True)):
+                  mock.patch.object(server, "ADMIT_BY_NEW", True), mock.patch.object(server, "YIELD_BY_EST", True),
+                  mock.patch.object(server, "YIELD_EST_GRID", 8192)):
             p.start()
             self.addCleanup(p.stop)
 
     def admit(self, ids):
-        """As generate_batched: estimated at arrival, noted as its read is sent, its EstRead registered."""
+        """As generate_batched: estimated at arrival, its EstRead registered (its head cut by the other reads), noted
+        as its read is sent."""
         reused, rank, ch = self.est.estimate(ids)
-        ch = self.est.note(list(ids), ch)
+        credit = self.e._est_head(self.est, reused, ch)
         with self.e.slot_cv:
-            return self.e._est_read_begin(len(ids) - rank, ch), ch
+            taints = self.e._est_taints()
+            head = self.e._est_credit(ch, reused, taints)
+            rec = self.e._est_read_begin(min(head, self.e._est_credit(ch, credit, taints)), ch, head)
+        return rec, self.est.note(list(ids), ch)
 
     def entry(self, ids):
-        _, rank, ch = self.est.estimate(ids)
-        return W(rank, 0.0, True, total=len(ids), ids=ids, chain=ch)
+        reused, rank, ch = self.est.estimate(ids)
+        return W(rank, 0.0, True, total=len(ids), ids=ids, chain=ch, credit=self.e._est_head(self.est, reused, ch),
+                 est_gen=self.e.gen)
 
     def test_a_warm_ram_cached_turn_is_short(self):
         """The production case: a 104K turn whose head is in the RAM cache (an earlier turn that ended; no slot holds
         it) waits with ~7K new tokens during a cold 55K read: the read gives way to it."""
         conv = self.SYS + list(range(200000, 300000))
-        self.est.note(conv, None)                       # its last turn ended: parked in the RAM cache
+        self.est.note(conv, None, end=True)             # its last turn ended: parked in the RAM cache
         cold = self.SYS + list(range(400000, 451000))
         rec, _ = self.admit(cold)                       # the running cold read (its system prompt was cached)
-        self.assertEqual(rec.reused, 4096)
+        self.assertEqual((rec.reused, rec.k), (0, 16))  # (mid-sequence: a grid less; its own blocks from block 16)
         warm = conv + list(range(500000, 507000))
         self.e.wait_lens = [self.entry(warm)]
         self.e.progress = (8000, len(cold))
@@ -277,6 +283,18 @@ class YieldByEst(unittest.TestCase):
             self.assertEqual(self.e._entry_new(self.e.wait_lens[0]), len(warm))
             self.assertFalse(self.e._shorter_waiting(len(cold), cold))
 
+    def test_a_head_that_does_not_end_at_a_finished_sequence_counts_a_grid_less(self):
+        """The engine restores a hybrid model's state only at a checkpoint (TESTLOG #90): a head that parts from a
+        finished sequence mid-way (fan-out on one document, an edited history) counts STRATA_YIELD_EST_GRID less."""
+        doc = self.SYS + list(range(200000, 232000))
+        self.est.note(doc + list(range(1, 2000)), None, end=True)       # a finished turn on the document
+        fan = doc + list(range(300000, 307000))                         # another question on the same document
+        e = self.entry(fan)
+        self.assertGreater(self.e._entry_new(e), 8192)                  # 7K new by the blocks, up to 15K read
+        self.assertEqual(e.credit, (len(doc) // 256) * 256 - 8192)
+        with mock.patch.object(server, "YIELD_EST_GRID", 0):            # 0: no deduction
+            self.assertLessEqual(self.e._entry_new(self.entry(fan)), 7256)
+
     def test_a_request_sharing_the_running_reads_start_is_not_short(self):
         self.est.note(self.SYS + [1, 2, 3], None)       # the system prompt was read before
         cold = self.SYS + list(range(400000, 451000))
@@ -286,7 +304,7 @@ class YieldByEst(unittest.TestCase):
         self.assertLess(e[0], 1024)                     # the order sees it as short ...
         self.e.wait_lens = [e]
         self.e.progress = (8000, len(cold))
-        self.assertEqual(self.e._entry_new(e), len(sib) - 4096)     # ... the give-way credits the system prompt only
+        self.assertEqual(self.e._entry_new(e), len(sib))    # ... the give-way credits nothing past the system prompt
         self.assertFalse(self.e._shorter_waiting(len(cold), cold))
 
     def test_a_request_sharing_a_paused_reads_start_is_not_short(self):
@@ -298,7 +316,8 @@ class YieldByEst(unittest.TestCase):
         e = self.entry(sib)
         self.assertLess(e[0], 1024)
         self.e.wait_lens.append(e)
-        self.assertEqual(self.e._entry_new(e), len(sib) - 10000)    # what the park slot holds, not the estimate
+        # not the estimate's ~30K (the slot count, older than STRATA_YIELD_BY_EST, still counts the park slot's part)
+        self.assertGreater(self.e._entry_new(e), 8192)
         running = list(range(900000, 960000))
         self.e.progress = (8000, len(running))
         self.assertFalse(self.e._shorter_waiting(len(running), running))
@@ -315,15 +334,46 @@ class YieldByEst(unittest.TestCase):
         with self.e.slot_cv:
             self.e._est_read_end(rec2, True, ch2)       # the retry's read completed: the start is read now
         self.assertFalse(self.e.est_aborted)
+        self.est.note(retry, ch2, end=True)             # (its prompt + output, as the request ends)
         e2 = self.entry(retry + list(range(1, 51)))
         self.assertLessEqual(self.e._entry_new(e2), 50 + 256)
 
+    def test_a_completed_read_sharing_only_an_aborted_reads_start_advances_it(self):
+        """Review: a read that completes sharing only the first blocks of an aborted one reads those, not the rest -
+        the aborted read keeps cutting from where the two part (it is dropped only once its last block is read)."""
+        cold = list(range(400000, 455000))
+        rec, ch = self.admit(cold)
+        with self.e.slot_cv:
+            self.e._est_read_end(rec, False, ch)        # a cold 55K read cancelled before its first token
+        other = cold[:2000] + list(range(900000, 901000))
+        rec2, ch2 = self.admit(other)
+        with self.e.slot_cv, mock.patch.object(server, "YIELD_EST_GRID", 0):
+            self.e._est_read_end(rec2, True, ch2)       # a request sharing its first 2,000 tokens completed
+        self.assertEqual([(a.reused, a.k) for a in self.e.est_aborted], [(1792, 7)])   # 7 whole blocks read
+        retry = cold + list(range(600000, 600100))
+        with mock.patch.object(server, "YIELD_EST_GRID", 0):
+            self.assertEqual(self.e._entry_new(self.entry(retry)), len(retry) - 1792)   # (not 316)
+        self.est.note(cold[:2000] + [1, 2, 3], None)    # (more of it known again does not lift the cut)
+        self.assertEqual(self.e._entry_new(self.entry(retry)), len(retry) - 1792)
+
+    def test_aborted_reads_beyond_the_limit_are_dropped_with_a_log_line(self):
+        with mock.patch.object(server, "YIELD_EST_ABORTED_MAX", 2), mock.patch("builtins.print") as pr:
+            for i in range(3):
+                rec, ch = self.admit(list(range(1000000 * (i + 1), 1000000 * (i + 1) + 3000)))
+                with self.e.slot_cv:
+                    self.e._est_read_end(rec, False, ch)
+        self.assertEqual(len(self.e.est_aborted), 2)
+        self.assertEqual(self.e.est_aborted_dropped, 1)
+        self.assertTrue(any("yield-by-est: aborted read" in str(c) for c in pr.call_args_list))
+
     def test_the_cached_count_follows_the_reads(self):
-        """_entry_new's cache key includes the reads that cut the credit: a read registered or ended recomputes it."""
+        """_entry_new's cache key includes the reads that cut the credit: a read registered or ended recomputes it.
+        A restart drops the credit (its estimate was made for the old process's caches)."""
         cold = list(range(400000, 455000))
         ch = self.est.note(cold, None)                  # noted (its EstRead below)
         sib = cold[:30000] + list(range(600000, 600200))
-        e = self.entry(sib)
+        with mock.patch.object(server, "YIELD_EST_GRID", 0):
+            e = self.entry(sib)
         self.assertLessEqual(self.e._entry_new(e), 456)
         with self.e.slot_cv:
             rec = self.e._est_read_begin(0, ch)
@@ -333,15 +383,14 @@ class YieldByEst(unittest.TestCase):
         with self.e.slot_cv:
             self.e._est_read_end(rec, True, ch)
         self.assertLessEqual(self.e._entry_new(e), 456)
-        self.e.gen = 2                                  # a restart: the old process's reads cut nothing
-        with self.e.slot_cv:
-            self.e._est_read_begin(0, ch)
-            self.e.gen = 3
-        self.assertLessEqual(self.e._entry_new(e), 456)
+        self.e.gen = 2                                  # a restart: neither its RAM cache nor the old reads exist
+        self.assertEqual(self.e._entry_new(e), len(sib))
+        e.held = None
+        self.assertEqual(self.e._entry_new(e), len(sib))
 
     def test_without_admit_by_new_the_old_numbers(self):
         conv = self.SYS + list(range(200000, 300000))
-        self.est.note(conv, None)
+        self.est.note(conv, None, end=True)
         warm = conv + list(range(500000, 503000))
         e = self.entry(warm)
         self.e.slot_held[1] = conv[:50000]
@@ -352,8 +401,11 @@ class YieldByEst(unittest.TestCase):
             self.assertEqual(self.e._entry_new(e), len(warm) - 50000)
         e.held = None
         self.assertLessEqual(self.e._entry_new(e), 3256)
-        # an entry whose plen is its length (a paused read, the running read's own) gets no credit
+        # an entry with no credit (a paused read, the running read's own, one without an estimate) as before
         self.assertEqual(self.e._entry_new(W(len(warm), 0.0, False, ids=warm)), len(warm) - 50000)
+        # one without block hashes gets none either (they are never hashed under slot_cv)
+        self.assertEqual(self.e._entry_new(W(e[0], 0.0, True, total=len(warm), ids=warm, credit=e.credit,
+                                             est_gen=1)), len(warm) - 50000)
 
 
 class YieldService(ParallelService):
@@ -491,7 +543,10 @@ class YieldByEstService(FakeEngineCase):
         patches = [mock.patch.object(server, "YIELD_SHORT", 600), mock.patch.object(server, "YIELD_MIN_LEFT", 256),
                    mock.patch.object(server, "YIELD_RETRY_S", 0.05), mock.patch.object(server, "ADMIT_BY_NEW", True),
                    mock.patch.object(server, "ADMIT_SHORT_FIRST", 8192),
-                   mock.patch.object(server, "ADMIT_MAX_WAIT_S", 45.0), mock.patch.object(server, "YIELD_BY_EST", True)]
+                   mock.patch.object(server, "ADMIT_MAX_WAIT_S", 45.0), mock.patch.object(server, "YIELD_BY_EST", True),
+                   # (the follow-up here is a new message after the first turn's text, not a continuation of its
+                   # prompt + reply: it parts from that mid-way, so no STRATA_YIELD_EST_GRID deduction here)
+                   mock.patch.object(server, "YIELD_EST_GRID", 0)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)

@@ -46,6 +46,10 @@ class AdmitEstimate:
     def __init__(self, block: int = BLOCK, max_blocks: int = 65536):
         self.block, self.max_blocks = int(block), max(1, int(max_blocks))
         self.known: dict[int, None] = {}            # chained hash -> None, least recently used first
+        # the last whole block of each sequence noted with end=True (a prompt + what it generated: the conversation
+        # cache holds it to its end, so a prompt that goes on from it restores there; elsewhere only at a checkpoint)
+        self.ends: dict[int, None] = {}
+        self.max_ends = max(64, self.max_blocks // 8)
         self.lock = threading.Lock()
         self.gen = None                             # the engine process the hashes are for (StrataEngine.gen)
         self.estimates = self.noted = self.dropped = 0
@@ -53,6 +57,7 @@ class AdmitEstimate:
     def clear(self):
         with self.lock:
             self.known.clear()
+            self.ends.clear()
 
     def reused(self, ch: list[int]) -> int:
         """Tokens of the start these block hashes describe that a recent sequence shared (whole blocks); the
@@ -76,11 +81,17 @@ class AdmitEstimate:
         r = min(self.reused(ch), max(0, n - 1))
         return r, max(1 if n else 0, n - r), ch
 
-    def note(self, ids, prefix: list[int] | None = None) -> list[int]:
+    def note(self, ids, prefix: list[int] | None = None, end: bool = False) -> list[int]:
         """`ids` were sent to the engine (a prompt being read, or a prompt + what it generated): their blocks are
-        known now.  `prefix`: the chain of a start of them (from estimate()), not hashed again."""
+        known now.  `prefix`: the chain of a start of them (from estimate()), not hashed again.  `end`: a finished
+        sequence (prompt + output) - its last whole block is remembered as an end (at_end)."""
         ch = chain(ids, self.block, prefix)
         with self.lock:
+            if end and ch:
+                self.ends.pop(ch[-1], None)
+                self.ends[ch[-1]] = None
+                while len(self.ends) > self.max_ends:
+                    del self.ends[next(iter(self.ends))]
             for h in reversed(ch):                  # deepest first: the start is the most recently used
                 self.known.pop(h, None)
                 self.known[h] = None
@@ -89,6 +100,15 @@ class AdmitEstimate:
                 self.dropped += 1
             self.noted += 1
         return ch
+
+    def at_end(self, ch: list[int], reused: int) -> bool:
+        """Whether a start of `reused` tokens (from estimate(), chain `ch`) ends at the last whole block of a finished
+        sequence noted with end=True (STRATA_YIELD_BY_EST: the engine restores exactly there)."""
+        k = -(-int(reused) // self.block)
+        if k <= 0 or k > len(ch):
+            return False
+        with self.lock:
+            return ch[k - 1] in self.ends
 
     def stats(self) -> dict:
         with self.lock:
