@@ -77,6 +77,55 @@ inline int pin_slot(const std::vector<Slot>& slots, int yslot, int admit_slot, i
     return usable(s) ? b : -1;
 }
 
+/// `BDROP <slot> [<tokens>]` (INFO drop_park=1): the server gave up the paused part a read left in <slot> - its
+/// request was cancelled, or ended without going on from it.  Nothing else clears `partial` then (no protocol line
+/// did): a retry of the same conversation copies the prefix from the slot as an unpinned source, which leaves it set,
+/// and every later BYIELD into the slot is refused ("holds another read that gave way") until an admission there.
+/// <tokens> is the YIELDED count the server heard for that park: the line drops only a part of exactly that length,
+/// so a stale line never drops a newer read's part.  parse_drop: false for a line that is not one (no reply either
+/// way: like BSTOP, the line is fire and forget).
+struct DropLine {
+    int slot = -1;
+    int64_t at = -1;   ///< the paused part's length; -1: any
+};
+inline bool parse_drop(const char* line, DropLine& d) {
+    d = DropLine{};
+    if (line == nullptr || line[0] != 'B' || line[1] != 'D' || line[2] != 'R' || line[3] != 'O' || line[4] != 'P' ||
+        line[5] != ' ')
+        return false;
+    char* e = nullptr;
+    const long b = std::strtol(line + 6, &e, 10);
+    if (e == line + 6 || b < 0 || b > 1 << 20) return false;
+    d.slot = (int) b;
+    while (*e == ' ') ++e;
+    if (*e == '\0') return true;
+    char* e2 = nullptr;
+    const long long q = std::strtoll(e, &e2, 10);
+    if (e2 == e || q <= 0) return false;   // (a malformed length: no drop rather than an unchecked one)
+    d.at = (int64_t) q;
+    return true;
+}
+
+/// What BDROP does to the slot (generate.cpp's BSlot; a template so the test has its own): an idle slot that holds a
+/// paused part (of `at` tokens, when given) forgets that it is one - its read's carry-over (checkpoint progress,
+/// --prefill-pipe plan, cut origin) goes.  The tokens, their K/V and the checkpoints stay: they are a valid prefix of
+/// that conversation, an ordinary cached slot now (as the give-back already used it, as an unpinned source).  So a
+/// drop never leaves anything that reads garbage: a resume that still named the slot would find no pin (pin_slot) and
+/// take the usual source search.  false: nothing dropped (not a paused part, decoding, another length).
+template <class Slot>
+inline bool drop_park(Slot& s, int64_t at) {
+    if (s.active || !s.partial) return false;
+    if (at >= 0 && (int64_t) s.ids.size() != at) return false;
+    s.partial = false;
+    s.partial_from0 = false;
+    s.partial_plan = {};
+    s.partial_next_check = -1;
+    s.partial_resume0 = -1;
+    s.partial_part_next.clear();
+    s.partial_tail_saved = false;
+    return true;
+}
+
 /// The chunks a run over [a0, b0) reads (host model of the prompt path's loop: c0 = a0, a0 + C, ...).
 inline std::vector<std::pair<int64_t, int64_t>> chunks(int64_t a0, int64_t b0, int64_t chunk) {
     std::vector<std::pair<int64_t, int64_t>> v;

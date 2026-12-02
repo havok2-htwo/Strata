@@ -15599,6 +15599,8 @@ int main(int argc, char** argv) {
         if (read_yield_on && o.batch > 0)
             std::printf("INFO read_yield=1 yield_row=%d\n",
                         strata::program::read_yield::yield_row(piped_groups, o.batch, o.batch_groups));
+        if (o.batch > 0)   // BDROP <slot> [<tokens>]: a paused read the server gave up (read_yield.hpp: parse_drop)
+            std::printf("INFO drop_park=1\n");
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
         strata::core::manifest::instance().write("ready");   // STRATA_MANIFEST (a no-op unless it is set)
@@ -18502,6 +18504,45 @@ int main(int argc, char** argv) {
             if (!batch_on()) strata::core::progress().busy.store(false);
             return true;
         };
+        // BDROP <slot> [<tokens>] (INFO drop_park=1; read_yield.hpp: parse_drop / drop_park): the server gave up the
+        // paused part a read left in the slot (its request was cancelled or ended without going on from it), so the
+        // slot no longer refuses a BYIELD as "holding another read that gave way".  No answer (as BSTOP), and no drain:
+        // it only clears an idle slot's flags, on this thread.  An old server never sends it: nothing changes then
+        auto drop_park_line = [&](const std::string& l) {
+            strata::program::read_yield::DropLine d;
+            if (!strata::program::read_yield::parse_drop(l.c_str(), d) || d.slot >= (int) bs.size()) {
+                std::fprintf(stderr, "strata batch: BDROP ignored (malformed or no such slot): %s\n", l.c_str());
+                return;
+            }
+            BSlot& sl = bs[(size_t) d.slot];
+            const int64_t held = (int64_t) sl.ids.size();
+            const bool was = sl.partial;
+            if (strata::program::read_yield::drop_park(sl, d.at))
+                std::fprintf(stderr, "strata batch: BDROP %d: the paused read it held (%lld tokens) was given up; the slot "
+                                     "keeps them as a cache\n", d.slot, (long long) held);
+            else if (trace)
+                std::fprintf(stderr, "strata trace: BDROP %d: nothing dropped (%s)\n", d.slot,
+                             sl.active ? "decoding" : !was ? "no paused read" : "another length");
+        };
+        // a BYIELD for slot ys taken ahead of the queue (the reads' line scans): a BDROP for ys the server sent before
+        // it still waits in the queue, so it goes first (else the BYIELD is refused for the part the BDROP gives up)
+        auto drop_park_queued = [&](int ys) {
+            std::vector<std::string> mine;
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                for (auto it = in_lines.begin(); it != in_lines.end();) {
+                    strata::program::read_yield::DropLine d;
+                    if (it->rfind("BDROP ", 0) == 0 && strata::program::read_yield::parse_drop(it->c_str(), d) &&
+                        d.slot == ys) {
+                        mine.push_back(std::move(*it));
+                        it = in_lines.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            for (const std::string& l : mine) drop_park_line(l);
+        };
         // STRATA_PIPE_OVERLAP, while a prompt is read beside the groups: a BSTOP that came meanwhile ends its slot at its
         // next window; a BYIELD is dropped (a pipelined read never gives way, as below; STRATA_READ_YIELD: it is kept for
         // the read, yield_take_asked)
@@ -18549,6 +18590,10 @@ int main(int argc, char** argv) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
+                if (line.rfind("BDROP ", 0) == 0) {   // (no lane end, no drain: drop_park_line)
+                    drop_park_line(line);
+                    continue;
+                }
                 // STRATA_SPEC_LANES: a line ends the lanes first, as it drains the groups (not a BSTOP: the lane ends that
                 // slot at its next verdict; not a BYIELD the groups would not drain for either)
                 if (lanes_live && line.rfind("BSTOP ", 0) != 0 &&
@@ -18590,6 +18635,10 @@ int main(int argc, char** argv) {
             if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                continue;
+            }
+            if (line.rfind("BDROP ", 0) == 0) {
+                drop_park_line(line);
                 continue;
             }
             if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
@@ -20680,7 +20729,8 @@ int main(int argc, char** argv) {
                 else if (reread_to > 0) why = "STRATA_CKPT_REREAD";
                 else if (yield_lent()) why = "the prompt chunk follows a loan of cache slots";
                 else if (bs[(size_t) ys].active) { why = "the slot is decoding"; final_no = false; }
-                else if (ys != admit_slot && bs[(size_t) ys].partial) {
+                // (a BDROP for ys still queued behind this read goes first: drop_park_queued)
+                else if (ys != admit_slot && bs[(size_t) ys].partial && (drop_park_queued(ys), bs[(size_t) ys].partial)) {
                     why = "the slot holds another read that gave way";
                     final_no = false;
                 }

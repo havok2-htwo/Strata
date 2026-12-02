@@ -185,6 +185,80 @@ int main() {
         CHECK(ry::pin_slot(sl, 3, 0, n, ok) == -1);
     }
 
+    // ---- BDROP <slot> [<tokens>] (INFO drop_park=1): the line
+    {
+        ry::DropLine d;
+        CHECK(ry::parse_drop("BDROP 11 85095", d) && d.slot == 11 && d.at == 85095);
+        CHECK(ry::parse_drop("BDROP 3", d) && d.slot == 3 && d.at == -1);
+        CHECK(ry::parse_drop("BDROP 3  ", d) && d.slot == 3 && d.at == -1);
+        CHECK(ry::parse_drop("BDROP 0 512", d) && d.slot == 0 && d.at == 512);
+        CHECK(!ry::parse_drop("BDROP", d) && !ry::parse_drop("BDROP ", d) && !ry::parse_drop("BDROP x", d));
+        CHECK(!ry::parse_drop("BDROP -1", d) && !ry::parse_drop("BDROP 3 x", d) && !ry::parse_drop("BDROP 3 0", d));
+        CHECK(!ry::parse_drop("BDROP 3 -5", d) && !ry::parse_drop("BSTOP 3", d) && !ry::parse_drop(nullptr, d));
+        CHECK(!ry::parse_drop("BDROPX 3", d) && d.slot == -1);
+    }
+
+    // ---- BDROP: the orphaned park of 2026-11-30 (a read paused in top-row slot 11, its client cancelled, a retry of
+    // the conversation copied the prefix from slot 11 as an unpinned source - partial stayed - and every later BYIELD 11
+    // was refused).  The drop clears exactly the park state; the prefix stays as a cache; nothing else is touched
+    {
+        struct Plan {
+            int64_t chunk = 0, to = 0;
+            bool operator==(const Plan& o) const { return chunk == o.chunk && to == o.to; }
+        };
+        struct S {
+            bool active = false, cached = false, partial = false, partial_from0 = false, partial_tail_saved = false;
+            int64_t partial_next_check = -1, partial_resume0 = -1;
+            std::vector<int64_t> partial_part_next;
+            Plan partial_plan;
+            std::vector<int32_t> ids;
+            int checks = 0;   // (stands for BSlot::checks: kept)
+        };
+        const int64_t q = 85095, n = 120000;
+        auto paused = [&](S& s, int64_t at) {
+            s = S{};
+            s.cached = s.partial = s.partial_from0 = s.partial_tail_saved = true;
+            s.partial_next_check = 98304;
+            s.partial_resume0 = 0;
+            s.partial_part_next = {98304, 98304};
+            s.partial_plan = Plan{2048, n};
+            s.ids.assign((size_t) at, 5);
+            s.checks = 3;
+        };
+        // yield_arm / park_yield's refusal for a slot that is not the admission's own
+        auto refused = [](const S& s) { return s.partial; };
+        auto ok = [](const S&) { return true; };
+        std::vector<S> sl(12);
+        paused(sl[11], q);
+        CHECK(ry::pin_slot(sl, 11, 2, n, ok) == 11);   // the live pause: its resume would go on from it
+        CHECK(refused(sl[11]));                         // ... and no other read may take the slot meanwhile
+        // the unpinned give-back of the retry leaves it all as it is (generate.cpp clears only for the pin): the orphan
+        const S before = sl[11];
+        // a stale or wrong line drops nothing: another length, a decoding slot, a slot without a paused part
+        CHECK(!ry::drop_park(sl[11], q - 512) && sl[11].partial && sl[11].partial_plan == before.partial_plan);
+        sl[11].active = true;
+        CHECK(!ry::drop_park(sl[11], q) && sl[11].partial);
+        sl[11].active = false;
+        CHECK(!ry::drop_park(sl[10], -1) && !sl[10].partial && !sl[10].cached);
+        // the server's BDROP 11 85095 (free_park of the cancelled request): the slot takes a BYIELD again
+        CHECK(ry::drop_park(sl[11], q));
+        CHECK(!refused(sl[11]) && !sl[11].partial && !sl[11].partial_from0 && !sl[11].partial_tail_saved);
+        CHECK(sl[11].partial_next_check == -1 && sl[11].partial_resume0 == -1 && sl[11].partial_part_next.empty());
+        CHECK(sl[11].partial_plan == Plan{});
+        // the tokens, their K/V and checkpoints stay: an ordinary cached prefix (no garbage for anyone)
+        CHECK(sl[11].cached && sl[11].ids == before.ids && sl[11].checks == before.checks && !sl[11].active);
+        // a resume that still named it finds no pin (the usual source search: never a half-carried read)
+        CHECK(ry::pin_slot(sl, 11, 2, n, ok) == -1);
+        // a second (repeated) line is a no-op
+        CHECK(!ry::drop_park(sl[11], q) && !ry::drop_park(sl[11], -1));
+        // no length: any paused part
+        paused(sl[7], 4096);
+        CHECK(ry::drop_park(sl[7], -1) && !sl[7].partial && sl[7].cached);
+        // a newer read paused into 11 after the line (another length) is kept by a stale BDROP 11 85095
+        paused(sl[11], 30720);
+        CHECK(!ry::drop_park(sl[11], q) && sl[11].partial && ry::pin_slot(sl, 11, 2, n, ok) == 11);
+    }
+
     if (fails == 0) std::printf("read_yield_test: ok\n");
     return fails == 0 ? 0 : 1;
 }
