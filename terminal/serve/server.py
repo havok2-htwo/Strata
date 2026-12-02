@@ -538,6 +538,12 @@ YIELD_SHORT = max(0, _int_env("STRATA_YIELD_SHORT", 0))
 YIELD_MIN_LEFT = max(1, _int_env("STRATA_YIELD_MIN_LEFT", max(1024, 4 * YIELD_SHORT)))
 YIELDS_MAX_ENV = max(0, _int_env("STRATA_YIELDS_MAX", 2))
 YIELD_RETRY_S = _timeout_env("STRATA_YIELD_RETRY_S", 2.0) or 0.0
+# STRATA_YIELD_REFUSED_S: a park slot the engine refused (`YIELDNO <slot> later`) is not picked again for this long
+# (default 600; 0: off).  A read that gave way and was cancelled while parked leaves the engine's `partial` in that
+# slot with no line to drop it, and the park pick chose that same slot every time: every give-way was refused until
+# an admission happened to land in it (2026-11-30 .. 12-02: 1,059 refusals, 0 yields).  An admission into the slot
+# resets it, so a request that ran in it lifts the mark.
+YIELD_REFUSED_S = _timeout_env("STRATA_YIELD_REFUSED_S", 600.0) or 0.0
 # --batch with images, on an engine without per-slot M-RoPE tables (no INFO mrope_slots=1): how long an image request
 # waits for the slots before it to finish (it runs alone, and new requests wait behind it) before it gives up with a 503
 # the client can retry.  STRATA_IMAGE_WAIT_S (0 = no limit).
@@ -1267,6 +1273,7 @@ class StrataEngine:
         self.slot_claims: set[int] = set()
         self.slot_releasing: set[int] = set()
         self._orphan_seen: dict[int, float] = {}
+        self.__dict__["yield_refused"] = {}   # STRATA_YIELD_REFUSED_S: park slot -> when the engine refused it
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
@@ -1982,11 +1989,19 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
                     self._yielded = (int(f[1]), int(f[2]))
+                    print(f"[strata] read yield: gave way at {int(f[2]):,} tokens, slot {int(f[1])} holds it", flush=True)
             elif line.startswith("YIELDNO "):            # STRATA_READ_YIELD: a BYIELD the engine did not take
                 f = line.split()                         # (<slot> later|final; no reason: later)
                 if len(f) >= 2 and f[1].lstrip("-").isdigit():
                     self._yield_no = int(f[1])
                     self._yield_no_final = f[2:3] == ["final"]
+                    prev = self._yield_refused().get(self._yield_no)
+                    first = prev is None or time.monotonic() - prev >= YIELD_REFUSED_S
+                    if not self._yield_no_final and YIELD_REFUSED_S > 0:
+                        self._yield_refused()[self._yield_no] = time.monotonic()
+                    if first or self._yield_no_final:
+                        print(f"[strata] read yield: the engine did not take slot {self._yield_no} "
+                              f"({'final' if self._yield_no_final else 'later'})", flush=True)
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
@@ -2599,6 +2614,10 @@ class StrataEngine:
         k = info.get("yield_row")
         return k if isinstance(k, int) and k >= 1 else 1
 
+    def _yield_refused(self) -> dict:
+        """STRATA_YIELD_REFUSED_S: park slot -> when the engine refused a BYIELD into it (`YIELDNO <slot> later`)."""
+        return self.__dict__.setdefault("yield_refused", {})
+
     def _yield_slot_ok(self, slot) -> bool:
         """STRATA_YIELD_SHORT: may the engine keep a read that gives way in this slot (no pad row writes it)."""
         k = self._yield_row()
@@ -2611,7 +2630,9 @@ class StrataEngine:
         group's window).  The request itself decodes in its own slot later.  None: none free now (asked again later)."""
         if own is not None and self._yield_slot_ok(own):
             return own
-        free = [b for b in self.slot_order if not self.slot_busy[b] and self._yield_slot_ok(b)]
+        now = time.monotonic()
+        free = [b for b in self.slot_order if not self.slot_busy[b] and self._yield_slot_ok(b) and
+                not (b in self._yield_refused() and now - self._yield_refused()[b] < YIELD_REFUSED_S)]
         if not free:
             return None
         return min(free, key=lambda b: (bool(self.slot_held[b]), self.slot_used[b]))
@@ -3348,6 +3369,7 @@ class StrataEngine:
             if slot is not None and same and not handed and slot < len(busy):
                 live_slots[slot] = None
                 used[slot] = time.time()
+                self._yield_refused().pop(slot, None)  # (its admission reset the engine's slot: STRATA_YIELD_REFUSED_S)
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it

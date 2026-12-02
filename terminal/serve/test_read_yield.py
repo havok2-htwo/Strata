@@ -116,6 +116,30 @@ class Rules(unittest.TestCase):
             e.info["yield_row"] = 1                                       # no pipelined groups: its own slot
             self.assertEqual(e._yield_park_pick(0, p), 0)
 
+    def test_a_refused_park_slot_is_skipped(self):
+        """2026-11-30..12-02: a read cancelled while parked left the engine's `partial` in slot 11; the pick chose 11
+        every time and every BYIELD came back `YIELDNO 11 later` (1,059 refusals, 0 yields)."""
+        e = engine(12, {"read_yield": 1, "yield_row": 3}, gs=3)
+        p = list(range(20000))
+        e.slot_held[11] = list(range(500))
+        e.slot_used = [0.0] * 12
+        e.slot_used[11] = -1.0                                            # the orphan: used longest ago
+        for b in (2, 5, 8):
+            e.slot_held[b] = [b]
+        with mock.patch.object(server, "YIELD_SHORT", 2048), mock.patch.object(server, "YIELD_REFUSED_S", 600.0):
+            with e.slot_cv:
+                self.assertEqual(e._yield_park_pick(0, p), 11)
+            e._yield_refused()[11] = time.monotonic()                     # as _control notes `YIELDNO 11 later`
+            with e.slot_cv:
+                self.assertIn(e._yield_park_pick(0, p), (2, 5, 8))       # another top row, not the refused one
+            e._yield_refused()[11] = time.monotonic() - 601.0             # the mark runs out: 11 again
+            with e.slot_cv:
+                self.assertEqual(e._yield_park_pick(0, p), 11)
+        with mock.patch.object(server, "YIELD_SHORT", 2048), mock.patch.object(server, "YIELD_REFUSED_S", 0.0):
+            e._yield_refused()[11] = time.monotonic()
+            with e.slot_cv:
+                self.assertEqual(e._yield_park_pick(0, p), 11)            # 0: off
+
     def test_new_token_estimates_are_cached_until_a_slot_changes(self):
         e = engine(4, {"read_yield": 1, "yield_row": 4})
         conv = list(range(5000))
