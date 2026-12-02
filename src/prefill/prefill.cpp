@@ -3530,6 +3530,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             yielded_at_ = pos0 + c0;
             break;
         }
+        chunk_t0_ = Clock::now();   // (chunk_started: STRATA_OVERLAP_DECODE_FLOOR's busy time)
         if (std::getenv("STRATA_TRACE")) {
             static Clock::time_point t0;   // process-wide: the stages run on different threads
             static bool set = false;

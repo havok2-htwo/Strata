@@ -98,6 +98,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
+#include "strata/program/decode_floor.hpp"
 #include "strata/program/read_yield.hpp"
 #include "strata/program/overlap_kvs.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -383,6 +384,20 @@ int64_t pipe_overlap_min_env() {
         return v ? std::max<int64_t>(0, std::atoll(v)) : int64_t(0);
     }();
     return n;
+}
+// STRATA_OVERLAP_DECODE_FLOOR=f (read once; unset or 0: off, no pause, today's timing; only with STRATA_PIPE_OVERLAP=1):
+// during an overlapped read with a slot decoding, every stage of the layer split pauses after each chunk for
+// f/(1-f) x its busy time, at most STRATA_OVERLAP_DECODE_FLOOR_CAP_MS (default 40), so the slots' windows get the GPUs
+// for about f of the read (decode_floor.hpp).  Timing only: the same chunks in the same order
+double overlap_decode_floor_env() {
+    static const double f =
+        pipe_overlap_env() ? strata::program::decode_floor::parse_floor(std::getenv("STRATA_OVERLAP_DECODE_FLOOR")) : 0.0;
+    return f;
+}
+double overlap_decode_floor_cap_env() {
+    static const double c =
+        strata::program::decode_floor::parse_cap_ms(std::getenv("STRATA_OVERLAP_DECODE_FLOOR_CAP_MS"));
+    return c;
 }
 // STRATA_PIPE_OVERLAP's debug knobs (tests only; unset: 0, nothing changes).  STRATA_PIPE_OVERLAP_FORCE_PADUP=1: a group
 // started during an overlapped read always runs padded up (a wider layout whose extra rows park no conversation, else
@@ -13879,6 +13894,13 @@ int main(int argc, char** argv) {
         // slots' windows keep the watchdog's beating meanwhile; and whether such a read runs (the test faults)
         std::atomic<int64_t> ov_read_beat{0};
         std::atomic<bool> ov_reading{false};
+        // STRATA_OVERLAP_DECODE_FLOOR (off: never written or read): the slots decoding beside the overlapped read (the
+        // main thread, every turn of its loop), the read's start (Clock ticks), its pauses for the summary line (stage
+        // 0's, every stage's, stage 0's chunks paused / at the cap / seen), and stop_req (declared further down)
+        std::atomic<int> ov_dec_slots{0};
+        std::atomic<Clock::rep> ov_read_t0{0};
+        std::atomic<int64_t> ov_floor_us0{0}, ov_floor_us_all{0}, ov_floor_n0{0}, ov_floor_capped0{0}, ov_floor_seen0{0};
+        const std::atomic<bool>* ov_stop_flag = nullptr;
         // STRATA_READ_YIELD: the slot a prompt read gives way into at its next chunk boundary that allows it (-1: none;
         // set on the main thread once the slot is checked, read by the read's thread), and a BYIELD the overlapped
         // read's line scan took that is not checked yet (main thread)
@@ -14174,6 +14196,45 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // STRATA_OVERLAP_DECODE_FLOOR: stage i, its chunk read (stream synchronized, before the hand-off), waits so the
+        // slots' windows get the GPUs.  Here and not at the first stage's should_yield: a pause there leaves stages
+        // 1..3 reading the chunks already handed on, so the idle time moves one GPU per chunk and never covers all
+        // of them at once; every stage pausing at the end of its own chunk idles all GPUs in the same stretch (each
+        // runs at the pipeline's period).  The wait breaks at once on a stop/abort (OvGuard sets stop_req), an armed
+        // BYIELD, the read's end or no slot decoding; it is at most the cap, so the watchdog never notices it
+        std::vector<Clock::time_point> floor_prev_end(stages.size() + 1);
+        auto overlap_floor_wait = [&](size_t i, const strata::prefill::Prefill& stage_sp) {
+            namespace dfl = strata::program::decode_floor;
+            const double f = overlap_decode_floor_env(), cap = overlap_decode_floor_cap_env();
+            auto pace = [&] {
+                return dfl::should_pace(f, ov_reading.load(std::memory_order_relaxed),
+                                        ov_dec_slots.load(std::memory_order_relaxed),
+                                        ov_stop_flag != nullptr && ov_stop_flag->load(std::memory_order_relaxed),
+                                        ov_yield_slot.load(std::memory_order_relaxed) >= 0);
+            };
+            const auto now = Clock::now();
+            const Clock::time_point read_t0{Clock::duration(ov_read_t0.load(std::memory_order_relaxed))};
+            const Clock::time_point c0 = stage_sp.chunk_started();
+            // the stage's busy time for this chunk; none when its chunk start is not from this read after its last
+            // pause (a path that does not set it): no pause then
+            const double busy = c0 >= std::max(read_t0, floor_prev_end[i])
+                                    ? std::chrono::duration<double, std::milli>(now - c0).count() : 0.0;
+            const double want = pace() ? dfl::pause_ms(f, busy, cap) : 0.0;
+            if (i == 0) ov_floor_seen0.fetch_add(1, std::memory_order_relaxed);
+            if (want > 0.0) {
+                const auto until = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(want));
+                for (auto t = now; t < until && pace(); t = Clock::now())
+                    std::this_thread::sleep_for(std::min<Clock::duration>(until - t, std::chrono::milliseconds(1)));
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - now).count();
+                ov_floor_us_all.fetch_add(us, std::memory_order_relaxed);
+                if (i == 0) {
+                    ov_floor_us0.fetch_add(us, std::memory_order_relaxed);
+                    ov_floor_n0.fetch_add(1, std::memory_order_relaxed);
+                    if (want >= cap) ov_floor_capped0.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            floor_prev_end[i] = Clock::now();
+        };
         if (multi_gpu) {   // the batched prompt is reported by its last stage (the drafter's rows are there)
             stages.back()->sp.on_chunk = std::move(sp.on_chunk);
             sp.on_chunk = nullptr;
@@ -14189,6 +14250,8 @@ int main(int argc, char** argv) {
                             e = "test fault (STRATA_PIPE_OVERLAP_TEST_FAULT=stage): stage 2's chunk failed";
                             return false;
                         }
+                        if (overlap_decode_floor_env() > 0.0 && ov_reading.load(std::memory_order_relaxed))
+                            overlap_floor_wait(i, stage_sp);
                     }
                     if (o.prompt_cache <= 0 || o.prompt_cache_every <= 0 || done < part_next[i]) return true;
                     part_next[i] = done + o.prompt_cache_every;
@@ -15282,6 +15345,7 @@ int main(int argc, char** argv) {
         };
         const auto in_shared = std::make_shared<StdinShared>();
         std::atomic<bool>& stop_req = in_shared->stop_req;
+        ov_stop_flag = &stop_req;   // (STRATA_OVERLAP_DECODE_FLOOR's wait breaks on it)
         std::mutex& in_mu = in_shared->mu;
         std::condition_variable& in_cv = in_shared->cv;
         std::deque<std::string>& in_lines = in_shared->lines;
@@ -21154,6 +21218,19 @@ int main(int argc, char** argv) {
                 // line leaves the watchdog's busy flag alone, as for a read between the windows
                 ov_active = true;
                 in_prompt_read = true;
+                // STRATA_OVERLAP_DECODE_FLOOR: the slots decoding (kept current below), the read's start, its counters
+                const bool floor_on = overlap_decode_floor_env() > 0.0;
+                auto dec_slots_now = [&] {
+                    int k = 0;
+                    for (size_t b = 0; b < bs.size(); ++b) k += bs[b].active && !bs[b].stop && (int) b != admit_slot;
+                    return k;
+                };
+                if (floor_on) {
+                    ov_dec_slots.store(dec_slots_now());
+                    ov_read_t0.store(Clock::now().time_since_epoch().count());
+                    for (auto* c : {&ov_floor_us0, &ov_floor_us_all, &ov_floor_n0, &ov_floor_capped0, &ov_floor_seen0})
+                        c->store(0);
+                }
                 ov_reading.store(true);
                 const bool planned = plan.chunk > 0, plan_single = planned && plan.single;
                 // without --aux-cpus the read's thread would inherit the host thread's one core and share it with
@@ -21205,6 +21282,7 @@ int main(int argc, char** argv) {
                         if (!pump(true)) { pump_ok = false; break; }   // pump answered ERR
                         scan_ctl_lines();
                         if (read_yield_on) yield_take_asked();
+                        if (floor_on) ov_dec_slots.store(dec_slots_now(), std::memory_order_relaxed);
                         const int64_t b = ov_read_beat.load(std::memory_order_relaxed);
                         if (b != beat_seen) {
                             beat_seen = b;
@@ -21285,6 +21363,13 @@ int main(int argc, char** argv) {
                              (long long) (ov_padded - padded0), (long long) (ov_waited - waited0),
                              gn > 0 ? (stage_verifier(0).ms_ple_urgent - ple_ms0) / (double) gn : 0.0, (long long) gn, hit,
                              wok ? "" : (" (" + we + ")").c_str());
+                if (floor_on)
+                    std::fprintf(stderr, "strata batch: overlap decode floor %.2f (cap %.0f ms): paused %.0f ms over %lld "
+                                         "of %lld chunks on stage 0 (%lld at the cap), %.0f ms on all stages\n",
+                                 overlap_decode_floor_env(), overlap_decode_floor_cap_env(),
+                                 (double) ov_floor_us0.load() / 1000.0, (long long) ov_floor_n0.load(),
+                                 (long long) ov_floor_seen0.load(), (long long) ov_floor_capped0.load(),
+                                 (double) ov_floor_us_all.load() / 1000.0);
                 if (!wok) {
                     e = we;
                     return false;

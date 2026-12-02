@@ -254,6 +254,17 @@ so the slots never wait for the read and the read is one run with no drain insid
   unbuffered source, `STRATA_IO_PREFETCH`): the experts come from the RAM arena or the mapped file. A prompt with
   pictures is read the usual way.
 
+`STRATA_PIPE_OVERLAP=1` (this fork's overlapped read, layer split only) has a decode floor:
+`STRATA_OVERLAP_DECODE_FLOOR=f` (unset or 0: off, today's timing; at most 0.9). While an overlapped read runs and at
+least one slot decodes, every stage pauses after each of its chunks (stream synchronized, before the hand-off) for
+f/(1-f) x its busy time on that chunk, at most `STRATA_OVERLAP_DECODE_FLOOR_CAP_MS` (default 40), so the GPUs' prompt
+streams idle together for about f of the read and the slots' windows run then. A pause at the first stage alone would
+not do it: the later stages keep reading the chunks already handed on and the idle time only moves from GPU to GPU.
+The wait ends at once on a stop or abort, an armed `BYIELD`, or when no slot decodes. Only the timing changes (the
+same chunks in the same order: the replies stay bit-identical); the read gets slower by about that share. One line per
+read: `strata batch: overlap decode floor f (cap C ms): paused X ms over N of M chunks on stage 0 (K at the cap), Y ms
+on all stages`.
+
 One log line per read (`strata batch: read N tokens on a thread of its own in X ms (concurrent, to Q of T); the slots
 decoded R rows meanwhile (S rows/s; stage k: W windows, H ms host each)`). Built for CUDA and HIP (HIP keeps the default
 stream priority, and is not run on a GPU here); SYCL does not have it.

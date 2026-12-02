@@ -19,6 +19,7 @@
 #include "strata/core/weights.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -257,6 +258,10 @@ public:
     std::function<bool(int64_t next_pos)> should_yield;
     /// Where the last `run` stopped for should_yield (-1: it read all it was given, or failed).
     int64_t yielded_at() const { return yielded_at_; }
+    /// When this stage began the chunk it reports next (run_impl's chunk loop, after the stop/yield checks; the
+    /// paths that do not walk that loop leave it as it was).  STRATA_OVERLAP_DECODE_FLOOR reads it in on_stage_chunk,
+    /// on this stage's thread: the stage's own busy time for the chunk, without the waits for its neighbours.
+    std::chrono::steady_clock::time_point chunk_started() const { return chunk_t0_; }
     /// KVA: the end of the positions the last run approximated (they are a prefix: chunks from the run's first position
     /// on), i.e. the first position whose final rows are real; 0 when that run approximated nothing.  Raised chunk by
     /// chunk, before on_chunk reports the chunk, so the draft layer can skip the chunk's cells.  Reset by every run.
@@ -388,6 +393,7 @@ private:
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     int64_t yielded_at_ = -1;           ///< should_yield's stop (yielded_at)
+    std::chrono::steady_clock::time_point chunk_t0_{};   ///< chunk_started()
     int64_t kva_floor_ = 0;             ///< kva_floor()
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
