@@ -544,6 +544,19 @@ YIELD_RETRY_S = _timeout_env("STRATA_YIELD_RETRY_S", 2.0) or 0.0
 # an admission happened to land in it (2026-11-30 .. 12-02: 1,059 refusals, 0 yields).  An admission into the slot
 # resets it, so a request that ran in it lifts the mark.
 YIELD_REFUSED_S = _timeout_env("STRATA_YIELD_REFUSED_S", 600.0) or 0.0
+# STRATA_YIELD_BY_EST=1 (opt-in; only with STRATA_ADMIT_BY_NEW=1, whose estimate it uses): the STRATA_YIELD_SHORT
+# give-way (and STRATA_READ_RR_Q's long/short split) counts a waiting request's new tokens as the lower of the slot count
+# above and STRATA_ADMIT_BY_NEW's estimate (serve/admit_est.py: the start it shares with what this server sent the
+# engine, i.e. its RAM conversation cache and checkpoints too) - a warm 100-170K turn with 0.5-8K new tokens whose head
+# is parked in the RAM cache is short then; by the slots alone it never is.  The estimate notes a prompt as its read is
+# SENT (#89, 90f73293), so its credit is cut where the request shares more than the cached head of a read whose blocks
+# it learnt that way: a read from its admission until its request ends (the running one, a paused or parked one, one
+# decoding: the engine copies a slot into its RAM cache only when the slot is overwritten), and one that ended before
+# its first token (cancelled, failed: the last 32, until a request reading the same start completes) - such a request
+# counts at most that read's own estimated head as cached.  Off (or without STRATA_ADMIT_BY_NEW): the slot count alone.
+# Still an estimate: the server does not see what the engine evicted from its RAM cache.
+YIELD_BY_EST = str(os.environ.get("STRATA_YIELD_BY_EST", "")).strip().lower() in ("1", "on", "true", "yes")
+YIELD_EST_ABORTED_MAX = 32
 # STRATA_READ_RR_Q=<tokens> (opt-in; unset or 0: off; needs STRATA_YIELD_SHORT and the engine's read_yield=1): two
 # long reads take turns instead of the second waiting for the whole first one.  The running read gives way (the same
 # BYIELD into a top-row park slot, resumed with yslot=) once it has read Q tokens in its current turn (counted from
@@ -964,14 +977,15 @@ class WaitEntry(list):
     only our switches use, so they can not shadow one another: `total` (its length, /v1/load), `ids` (its tokens,
     STRATA_YIELD_SHORT), `held` (the cached new-token count, see StrataEngine._entry_new) and `unadmitted` (back from
     waiting for a slot: /v1/load counts it in `admitting` already), `rr` (a read paused by STRATA_READ_RR_Q: it takes
-    turns), `after` (its after_epoch).  Compared by identity (`entry in wait_lens` never compares the prompts)."""
-    __slots__ = ("total", "ids", "held", "unadmitted", "rr", "after")
+    turns), `after` (its after_epoch), `chain` (STRATA_YIELD_BY_EST: its prompt's admit_est block hashes, computed
+    once when needed).  Compared by identity (`entry in wait_lens` never compares the prompts)."""
+    __slots__ = ("total", "ids", "held", "unadmitted", "rr", "after", "chain")
     __eq__ = object.__eq__
     __ne__ = object.__ne__
     __hash__ = object.__hash__
 
     def __init__(self, plen, arrival, new=False, prompt=None, request=None, *, total=None, ids=None,
-                 unadmitted=False, rr=False):
+                 unadmitted=False, rr=False, chain=None):
         super().__init__((plen, arrival, new, prompt, request))
         self.total = plen if total is None else int(total)
         self.ids = ids
@@ -979,12 +993,27 @@ class WaitEntry(list):
         self.unadmitted = bool(unadmitted)
         self.rr = bool(rr)
         self.after = None       # (_take_control's after_epoch: a paused read goes once another took the lines)
+        self.chain = chain
 
     plen = property(lambda self: self[0])
     arrival = property(lambda self: self[1])
     new = property(lambda self: self[2])
     prompt = property(lambda self: self[3])
     request = property(lambda self: self[4])
+
+
+class EstRead:
+    """STRATA_YIELD_BY_EST: a read whose prompt STRATA_ADMIT_BY_NEW's estimate noted as it was sent (StrataEngine.
+    est_reads while its request runs, est_aborted after one that ended before its first token): `reused` - the head its
+    own estimate counted as cached then; `k`, `h` - the index and hash of the first block after that head (None: its
+    prompt has no whole block there, so nothing the estimate learnt from it reaches past its head)."""
+    __slots__ = ("seq", "gen", "reused", "k", "h")
+    _seq = iter(range(1, 1 << 62))
+
+    def __init__(self, gen, reused: int, chain: list[int] | None, block: int):
+        self.seq, self.gen, self.reused = next(EstRead._seq), gen, int(reused)
+        self.k = self.reused // max(1, int(block))
+        self.h = chain[self.k] if chain is not None and self.k < len(chain) else None
 
 
 class StrataEngine:
@@ -2253,7 +2282,8 @@ class StrataEngine:
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
                       quiet: bool = False, unadmitted: bool = False, total: int | None = None,
-                      since: float | None = None, ids: list[int] | None = None, rr: bool = False):
+                      since: float | None = None, ids: list[int] | None = None, rr: bool = False,
+                      chain: list[int] | None = None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these) - while an image request
@@ -2266,12 +2296,14 @@ class StrataEngine:
         for that slot).  `total`: the prompt's length when `plen` is the estimate of its new tokens (STRATA_ADMIT_BY_NEW;
         /v1/load shows both).  `since`: its first arrival (a request not admitted yet that asks again after waiting for
         a slot keeps its place and its STRATA_ADMIT_MAX_WAIT_S).  `ids`: its tokens (STRATA_YIELD_SHORT: a paused read
-        gives way to a request with few new tokens).  `rr`: a read paused by STRATA_READ_RR_Q (it takes turns)."""
+        gives way to a request with few new tokens).  `rr`: a read paused by STRATA_READ_RR_Q (it takes turns).
+        `chain`: its prompt's admit_est block hashes, when the estimate made them (STRATA_YIELD_BY_EST)."""
         def stands_back():                              # (the caller holds slot_cv; getattr: a stand-in owner may lack it)
             return ((new or unadmitted) and bool(getattr(self, "image_line", ())) and
                     getattr(cancel, "_strata_preslot", None) is None)
         entry = WaitEntry(plen, time.monotonic() if since is None else float(since), new, prompt, cancel,
-                          total=total, ids=ids if YIELD_SHORT > 0 else None, unadmitted=unadmitted, rr=rr)
+                          total=total, ids=ids if YIELD_SHORT > 0 else None, unadmitted=unadmitted, rr=rr,
+                          chain=chain if YIELD_SHORT > 0 else None)
         entry.after = after_epoch
 
         def may_go():                                   # (the caller holds slot_cv)
@@ -2697,20 +2729,80 @@ class StrataEngine:
 
     def _entry_new(self, e) -> int:
         """_new_tokens of a waiting entry (a WaitEntry with `ids`; any other entry: its `plen`), computed again only
-        when a slot's held tokens changed (each assignment puts a new list there: their ids and lengths are the key),
-        so the checks under slot_cv do not compare long token lists every time.  Only what a slot holds counts, also
-        with STRATA_ADMIT_BY_NEW: its estimate (`plen`) notes a prompt once its read is SENT, so a request sharing the
-        start of a read still in progress would look short and the read would give way to it for nothing; the
-        estimate orders admissions only."""
+        when a slot's held tokens changed (each assignment puts a new list there: their ids and lengths are the key)
+        or, with STRATA_YIELD_BY_EST, the reads that cut the estimate's credit (_est_taints: their seq numbers are the
+        key's second part), so the checks under slot_cv do not compare long token lists every time.  Without
+        STRATA_YIELD_BY_EST only what a slot holds counts, also with STRATA_ADMIT_BY_NEW: its estimate (`plen`) notes a
+        prompt once its read is SENT, so a request sharing the start of a read still in progress would look short and
+        the read would give way to it for nothing (#89).  With it: the lower of that and the estimate, whose credit is
+        cut where the request shares more than a running, paused or aborted read's own cached head (_est_credit)."""
         ids = getattr(e, "ids", None)
         if ids is None:
             return e[0]
-        key = tuple((id(h), len(h)) for h in self.slot_held)
+        credit = 0
+        if YIELD_BY_EST and ADMIT_BY_NEW and getattr(e, "total", None) == len(ids):
+            credit = min(len(ids) - 1, len(ids) - int(e[0]))    # (plen: the estimate's new tokens; its length: none)
+        taints = self._est_taints() if credit > 0 else ()
+        key = (tuple((id(h), len(h)) for h in self.slot_held), tuple(r.seq for r in taints))
         if e.held is not None and e.held[0] == key:
             return e.held[1]
         v = self._new_tokens(ids, e.total)
+        if credit > 0:
+            v = min(v, len(ids) - self._est_credit(e, credit, taints))
         e.held = (key, v)
         return v
+
+    def _est_taints(self) -> list:
+        """STRATA_YIELD_BY_EST (the caller holds slot_cv): the reads whose noted blocks may not be cached (EstRead):
+        every one whose request runs, and the aborted ones - of this engine process (a restart empties the estimate)."""
+        g = getattr(self, "gen", None)
+        out = [r for r in self.__dict__.get("est_reads", {}).values() if r.gen == g and r.h is not None]
+        out += [r for r in self.__dict__.get("est_aborted", ()) if r.gen == g]
+        return out
+
+    def _est_credit(self, e, credit: int, taints) -> int:
+        """STRATA_YIELD_BY_EST (the caller holds slot_cv): the estimate's cached head of entry `e` (`credit` tokens),
+        cut to a read's own head (`reused`) where `e` shares that read's first block past it - the estimate may have
+        learnt those blocks from the read's prompt as it was sent, not from a cache.  (A shared start no longer than
+        the read's head - one client's system prompt and tools - cuts nothing.)"""
+        cands = [r for r in taints if r.reused < credit]
+        if not cands:
+            return credit
+        if e.chain is None:
+            from serve.admit_est import BLOCK, chain
+            est = self.__dict__.get("admit_est")
+            e.chain = chain(e.ids, est.block if est is not None else BLOCK)
+        ch = e.chain
+        for r in cands:
+            if r.k < len(ch) and ch[r.k] == r.h:
+                credit = min(credit, r.reused)
+        return credit
+
+    def _est_read_begin(self, reused: int, chain: list[int] | None):
+        """STRATA_YIELD_BY_EST (the caller holds slot_cv): a request's prompt was noted as its read was sent: its
+        EstRead, kept in est_reads until _est_read_end."""
+        est = self.__dict__.get("admit_est")
+        r = EstRead(getattr(self, "gen", None), reused, chain, est.block if est is not None else 256)
+        if r.h is not None:                             # (one with no block past its head can not mislead)
+            self.__dict__.setdefault("est_reads", {})[r.seq] = r
+        return r
+
+    def _est_read_end(self, r, completed: bool, chain: list[int] | None):
+        """STRATA_YIELD_BY_EST (the caller holds slot_cv): the request of read `r` ended.  `completed` (it produced a
+        token: its whole prompt was read): an aborted read whose first block past its head this prompt shares is read
+        now as well, and is dropped; else `r` stays as an aborted one (its prompt's blocks stay in the estimate)."""
+        self.__dict__.get("est_reads", {}).pop(r.seq, None)
+        ab = self.__dict__.get("est_aborted")
+        if ab is None:
+            ab = self.__dict__.setdefault("est_aborted", collections.deque(maxlen=YIELD_EST_ABORTED_MAX))
+        if completed:
+            if chain and ab:
+                keep = [a for a in ab if not (a.k < len(chain) and chain[a.k] == a.h)]
+                if len(keep) != len(ab):
+                    ab.clear()
+                    ab.extend(keep)
+        elif r.h is not None and r.gen == getattr(self, "gen", None):
+            ab.append(r)
 
     def _new_tokens(self, ids: list[int] | None, plen: int = 0) -> int:
         """STRATA_YIELD_SHORT (the caller holds slot_cv): the tokens a prompt would read - its length minus the longest
@@ -2967,6 +3059,17 @@ class StrataEngine:
         by_new = est is not None                        # (the #656 give-way below compares the same estimate)
         arrived_at = time.monotonic()                   # (STRATA_ADMIT_BY_NEW: its first arrival)
         noted = threading.Lock()
+        # STRATA_YIELD_BY_EST: this request's EstRead from its noting on ("rec"), and whether its `finally` ran
+        # ("ended": a noting on another thread after it registers nothing) - both under slot_cv
+        est_read = {"rec": None, "ended": False}
+
+        def est_read_done():
+            if by_new:                                  # STRATA_YIELD_BY_EST: its read no longer runs
+                with self.slot_cv:
+                    est_read["ended"] = True
+                    if est_read["rec"] is not None:
+                        self._est_read_end(est_read["rec"], bool(out), est_chain)
+                        est_read["rec"] = None
 
         def admitted():
             # STRATA_ADMIT_BY_NEW: once, as its first read is sent - its GEN / BGEN, or the BCO line of a request
@@ -2981,16 +3084,25 @@ class StrataEngine:
                     "long, max-wait" if waited >= ADMIT_MAX_WAIT_S else "long")
             print(f"[strata] admit: total {len(ids)}, est. new {rank} (cached ~{len(ids) - rank}), "
                   f"waited {waited:.1f} s, {kind}, {behind} waiting", flush=True)
+            if YIELD_BY_EST and est_chain is not None:  # its blocks are known before they are read (#89): counted
+                with self.slot_cv:                      # before the estimate knows them (the chain is its prompt's)
+                    if not est_read["ended"]:
+                        est_read["rec"] = self._est_read_begin(len(ids) - rank, est_chain)
             try:
                 est_chain = est.note(list(ids), est_chain)   # read now: a request with the same start reuses it
             except Exception:
                 est_chain = None
         if by_new:
             cancel._strata_admitted = admitted
-        ok = yield from self._take_control(cancel, rank, new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None,
-                                           total=len(prompt), ids=prompt)
+        try:
+            ok = yield from self._take_control(cancel, rank, new=True,
+                                               prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None,
+                                               total=len(prompt), ids=prompt, chain=est_chain)
+        except BaseException:
+            est_read_done()                             # (a STRATA_COALESCE_PREFILL follower is noted while it waits)
+            raise
         if not ok:
+            est_read_done()
             self._release_preslot(cancel)
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -3254,7 +3366,8 @@ class StrataEngine:
                                 # STRATA_ADMIT_BY_NEW, not admitted yet: it asks again as it did first - by its
                                 # estimate (not re-estimated: its own prompt is noted), keeping its arrival time
                                 ok = yield from (self._take_control(cancel, rank, new=True, unadmitted=True,
-                                                                    total=len(prompt), since=arrived_at, ids=prompt)
+                                                                    total=len(prompt), since=arrived_at, ids=prompt,
+                                                                    chain=est_chain)
                                                  if by_new and not out else
                                                  self._take_control(cancel, len(prompt), unadmitted=not out,
                                                                     ids=prompt))
@@ -3505,6 +3618,7 @@ class StrataEngine:
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
+            est_read_done()
             undrained = None                            # the line this request's exchange still owes, from an engine that runs
             drained_yield = []                          # BDROP: a YIELDED among the lines drained here (the read gave way
             #                                             to a BYIELD sent before the request left: the engine holds that part)

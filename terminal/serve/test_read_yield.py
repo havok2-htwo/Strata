@@ -230,6 +230,132 @@ class WithAdmitByNew(unittest.TestCase):
             self.assertTrue(e._shorter_waiting(40000, prompt))
 
 
+class YieldByEst(unittest.TestCase):
+    """STRATA_YIELD_BY_EST beside STRATA_ADMIT_BY_NEW: the give-way counts the estimate's cached head too (the engine's
+    RAM conversation cache), but never the part of it the estimate learnt from a read in progress, paused, decoding
+    or aborted (#89)."""
+
+    SYS = list(range(100000, 104096))                   # one client's system prompt and tools: 16 whole blocks
+
+    def setUp(self):
+        from serve.admit_est import AdmitEstimate
+        self.e = engine(4, {"read_yield": 1, "yield_row": 4})
+        self.e.gen = 1
+        self.est = self.e.admit_est = AdmitEstimate(max_blocks=8192)
+        self.est.gen = 1
+        for p in (mock.patch.object(server, "YIELD_SHORT", 8192), mock.patch.object(server, "YIELD_MIN_LEFT", 8192),
+                  mock.patch.object(server, "ADMIT_BY_NEW", True), mock.patch.object(server, "YIELD_BY_EST", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def admit(self, ids):
+        """As generate_batched: estimated at arrival, noted as its read is sent, its EstRead registered."""
+        reused, rank, ch = self.est.estimate(ids)
+        ch = self.est.note(list(ids), ch)
+        with self.e.slot_cv:
+            return self.e._est_read_begin(len(ids) - rank, ch), ch
+
+    def entry(self, ids):
+        _, rank, ch = self.est.estimate(ids)
+        return W(rank, 0.0, True, total=len(ids), ids=ids, chain=ch)
+
+    def test_a_warm_ram_cached_turn_is_short(self):
+        """The production case: a 104K turn whose head is in the RAM cache (an earlier turn that ended; no slot holds
+        it) waits with ~7K new tokens during a cold 55K read: the read gives way to it."""
+        conv = self.SYS + list(range(200000, 300000))
+        self.est.note(conv, None)                       # its last turn ended: parked in the RAM cache
+        cold = self.SYS + list(range(400000, 451000))
+        rec, _ = self.admit(cold)                       # the running cold read (its system prompt was cached)
+        self.assertEqual(rec.reused, 4096)
+        warm = conv + list(range(500000, 507000))
+        self.e.wait_lens = [self.entry(warm)]
+        self.e.progress = (8000, len(cold))
+        self.assertLessEqual(self.e._entry_new(self.e.wait_lens[0]), 7256)  # (whole 256-token blocks)
+        self.assertTrue(self.e._shorter_waiting(len(cold), cold))
+        with mock.patch.object(server, "YIELD_BY_EST", False):          # off: the slots alone, as before
+            self.e.wait_lens[0].held = None
+            self.assertEqual(self.e._entry_new(self.e.wait_lens[0]), len(warm))
+            self.assertFalse(self.e._shorter_waiting(len(cold), cold))
+
+    def test_a_request_sharing_the_running_reads_start_is_not_short(self):
+        self.est.note(self.SYS + [1, 2, 3], None)       # the system prompt was read before
+        cold = self.SYS + list(range(400000, 451000))
+        self.admit(cold)                                # sent: the estimate knows all of it, nothing is read yet
+        sib = cold[:40000] + list(range(600000, 600500))
+        e = self.entry(sib)
+        self.assertLess(e[0], 1024)                     # the order sees it as short ...
+        self.e.wait_lens = [e]
+        self.e.progress = (8000, len(cold))
+        self.assertEqual(self.e._entry_new(e), len(sib) - 4096)     # ... the give-way credits the system prompt only
+        self.assertFalse(self.e._shorter_waiting(len(cold), cold))
+
+    def test_a_request_sharing_a_paused_reads_start_is_not_short(self):
+        paused = list(range(700000, 760000))            # a cold read that gave way at 10,000 into slot 3
+        self.admit(paused)
+        self.e.slot_held[3] = paused[:10000]
+        self.e.wait_lens = [W(len(paused), 0.0, False, ids=paused)]
+        sib = paused[:30000] + list(range(800000, 800300))
+        e = self.entry(sib)
+        self.assertLess(e[0], 1024)
+        self.e.wait_lens.append(e)
+        self.assertEqual(self.e._entry_new(e), len(sib) - 10000)    # what the park slot holds, not the estimate
+        running = list(range(900000, 960000))
+        self.e.progress = (8000, len(running))
+        self.assertFalse(self.e._shorter_waiting(len(running), running))
+
+    def test_an_aborted_read_cuts_until_a_read_of_the_same_start_completes(self):
+        cold = list(range(400000, 455000))
+        rec, ch = self.admit(cold)
+        retry = cold + list(range(600000, 600100))     # a client's retry after a timeout
+        e = self.entry(retry)
+        with self.e.slot_cv:
+            self.e._est_read_end(rec, False, ch)        # cancelled before its first token
+        self.assertEqual(self.e._entry_new(e), len(retry))
+        rec2, ch2 = self.admit(retry)
+        with self.e.slot_cv:
+            self.e._est_read_end(rec2, True, ch2)       # the retry's read completed: the start is read now
+        self.assertFalse(self.e.est_aborted)
+        e2 = self.entry(retry + list(range(1, 51)))
+        self.assertLessEqual(self.e._entry_new(e2), 50 + 256)
+
+    def test_the_cached_count_follows_the_reads(self):
+        """_entry_new's cache key includes the reads that cut the credit: a read registered or ended recomputes it."""
+        cold = list(range(400000, 455000))
+        ch = self.est.note(cold, None)                  # noted (its EstRead below)
+        sib = cold[:30000] + list(range(600000, 600200))
+        e = self.entry(sib)
+        self.assertLessEqual(self.e._entry_new(e), 456)
+        with self.e.slot_cv:
+            rec = self.e._est_read_begin(0, ch)
+        self.assertEqual(self.e._entry_new(e), len(sib))
+        with mock.patch.object(self.e, "_new_tokens", side_effect=AssertionError("not cached")):
+            self.assertEqual(self.e._entry_new(e), len(sib))
+        with self.e.slot_cv:
+            self.e._est_read_end(rec, True, ch)
+        self.assertLessEqual(self.e._entry_new(e), 456)
+        self.e.gen = 2                                  # a restart: the old process's reads cut nothing
+        with self.e.slot_cv:
+            self.e._est_read_begin(0, ch)
+            self.e.gen = 3
+        self.assertLessEqual(self.e._entry_new(e), 456)
+
+    def test_without_admit_by_new_the_old_numbers(self):
+        conv = self.SYS + list(range(200000, 300000))
+        self.est.note(conv, None)
+        warm = conv + list(range(500000, 503000))
+        e = self.entry(warm)
+        self.e.slot_held[1] = conv[:50000]
+        with mock.patch.object(server, "ADMIT_BY_NEW", False):
+            self.assertEqual(self.e._entry_new(e), len(warm) - 50000)
+        e.held = None
+        with mock.patch.object(server, "YIELD_BY_EST", False):
+            self.assertEqual(self.e._entry_new(e), len(warm) - 50000)
+        e.held = None
+        self.assertLessEqual(self.e._entry_new(e), 3256)
+        # an entry whose plen is its length (a paused read, the running read's own) gets no credit
+        self.assertEqual(self.e._entry_new(W(len(warm), 0.0, False, ids=warm)), len(warm) - 50000)
+
+
 class YieldService(ParallelService):
     """The real StrataEngine and Service over HTTP with the fake engine's STRATA_READ_YIELD answers."""
 
@@ -349,6 +475,70 @@ class YieldAdmitService(YieldService):
         self.assertEqual(res[short_q][0], "ok, done.")
         self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
         self.assertIsNotNone(self.engine.__dict__.get("admit_est"))
+
+
+class YieldByEstService(FakeEngineCase):
+    """STRATA_YIELD_BY_EST over HTTP with the fake engine (STRATA_ADMIT_BY_NEW on): a follow-up whose head only the
+    estimate knows (no slot holds it - the RAM cache's case) is given way to; a request sharing the start of the read
+    in progress is not, although the estimate (noted as that read was sent) calls it short."""
+
+    def start(self, slots, *a, **kw):
+        with mock.patch("serve.test_parallel.FAKE_BATCH", FAKE_YIELD):
+            super().start(slots, *a, **kw)
+
+    def setUp(self):
+        # (600: the follow-up's ~460 new tokens - the estimate counts whole 256-token blocks - and the sibling's ~270)
+        patches = [mock.patch.object(server, "YIELD_SHORT", 600), mock.patch.object(server, "YIELD_MIN_LEFT", 256),
+                   mock.patch.object(server, "YIELD_RETRY_S", 0.05), mock.patch.object(server, "ADMIT_BY_NEW", True),
+                   mock.patch.object(server, "ADMIT_SHORT_FIRST", 8192),
+                   mock.patch.object(server, "ADMIT_MAX_WAIT_S", 45.0), mock.patch.object(server, "YIELD_BY_EST", True)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def yields(self):
+        return [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
+
+    def warm_follow_up(self):
+        """A first turn ends; its slot is overwritten (cleared here: the engine's RAM cache keeps it) -> the next text."""
+        first = "conv " * 300
+        self.assertEqual(self.chat(first, max_tokens=16)["choices"][0]["message"]["content"], "ok, done.")
+        with self.engine.slot_cv:
+            for b in range(self.engine.batch):
+                self.engine.slot_held[b] = []
+        return first + "more " * 40
+
+    def test_a_warm_follow_up_is_given_way_to(self):
+        self.start(4, says_groups=2, more=["--read-yield", "2"])
+        follow = self.warm_follow_up()
+        long_q = "long " * 600
+        res = self.race(long_q, follow)
+        self.assertEqual(res[long_q][0], "ok, done.")
+        self.assertEqual(res[follow][0], "ok, done.")
+        self.assertTrue(self.yields(), self.log.read_text())
+        self.assertLess(res[follow][1], res[long_q][1] - 0.3, res)
+        self.assertFalse(self.engine.__dict__.get("est_reads"))      # every request ended: none still counts
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_off_the_warm_follow_up_waits(self):
+        self.start(4, says_groups=2, more=["--read-yield", "2"])
+        with mock.patch.object(server, "YIELD_BY_EST", False):
+            follow = self.warm_follow_up()
+            long_q = "long " * 600
+            res = self.race(long_q, follow)
+        self.assertEqual(res[follow][0], "ok, done.")
+        self.assertFalse(self.yields(), self.log.read_text())
+
+    def test_a_request_sharing_the_running_reads_start_is_not_given_way_to(self):
+        self.start(4, says_groups=2, more=["--read-yield", "2"])
+        long_q = "long " * 600
+        sib = "long " * 560 + "tail"
+        res = self.race(long_q, sib)
+        self.assertEqual(res[long_q][0], "ok, done.")
+        self.assertEqual(res[sib][0], "ok, done.")
+        self.assertFalse(self.yields(), self.log.read_text())
+        self.assertFalse(self.engine.__dict__.get("est_reads"))
+        self.assertFalse(any(self.engine.slot_busy))
 
 
 # BDROP (INFO drop_park=1): the fake engine with --drop-park says it and answers BDROP <slot> <tokens> (log: BDROP <slot>
