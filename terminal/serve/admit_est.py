@@ -50,6 +50,12 @@ class AdmitEstimate:
         # cache holds it to its end, so a prompt that goes on from it restores there; elsewhere only at a checkpoint)
         self.ends: dict[int, None] = {}
         self.max_ends = max(64, self.max_blocks // 8)
+        # restore points (mark()): the chained hash of the whole blocks in front of a point (SEED for a point in the
+        # first block) -> {hash of the tokens from there to the point: the point}, least recently used first.  The
+        # engine checkpoints a read prompt at its turn boundary (the last <|im_start|>), in front of its last message
+        # (STRATA_MSG_CKPT_TAIL) and at the end of its system prompt (--prompt-cache-root): not at a 256-token block
+        self.points: dict[int, dict[int, int]] = {}
+        self.max_points = self.max_ends
         self.lock = threading.Lock()
         self.gen = None                             # the engine process the hashes are for (StrataEngine.gen)
         self.estimates = self.noted = self.dropped = 0
@@ -58,6 +64,7 @@ class AdmitEstimate:
         with self.lock:
             self.known.clear()
             self.ends.clear()
+            self.points.clear()
 
     def reused(self, ch: list[int]) -> int:
         """Tokens of the start these block hashes describe that a recent sequence shared (whole blocks); the
@@ -110,7 +117,50 @@ class AdmitEstimate:
         with self.lock:
             return ch[k - 1] in self.ends
 
+    def mark(self, ids, points, prefix: list[int] | None = None) -> None:
+        """A prompt `ids` was read to its end (its request produced a token): the engine took a conversation
+        checkpoint after each of the first `points` tokens (0 < p < len(ids)) - it can restore a later prompt that
+        starts with ids[:p] to exactly there.  `prefix`: the chain of a start of `ids` (not hashed again)."""
+        n = len(ids)
+        pts = sorted({int(p) for p in points if 0 < int(p) < n})
+        if not pts:
+            return
+        ch = chain(ids[:pts[-1]], self.block, prefix[:pts[-1] // self.block] if prefix else None)
+        with self.lock:
+            for p in pts:
+                j = p // self.block
+                ph = ch[j - 1] if j else SEED
+                d = self.points.pop(ph, None) or {}
+                d[hash(tuple(ids[j * self.block:p]))] = p
+                while len(d) > 16:                  # (one prefix, many branches: the oldest go)
+                    del d[next(iter(d))]
+                self.points[ph] = d
+            while len(self.points) > self.max_points:
+                del self.points[next(iter(self.points))]
+
+    def restorable(self, ids, ch: list[int], reused: int) -> int:
+        """The deepest restore point (mark()) a prompt `ids` (chain `ch`) starts with, looked for in the whole
+        blocks of its estimated head (`reused`, from estimate()) and the block right after it (a point lies
+        anywhere in a block: the turn boundary of a prompt whose last block is partial); 0: none."""
+        k = min(int(reused) // self.block, len(ch))
+        n = len(ids)
+        with self.lock:
+            for j in range(k, -1, -1):
+                ph = ch[j - 1] if j else SEED
+                d = self.points.get(ph)
+                if not d:
+                    continue
+                best, j0 = 0, j * self.block
+                for t, p in d.items():
+                    if best < p < n and hash(tuple(ids[j0:p])) == t:
+                        best = p
+                if best:
+                    self.points[ph] = self.points.pop(ph)
+                    return best
+        return 0
+
     def stats(self) -> dict:
         with self.lock:
             return {"blocks": len(self.known), "max_blocks": self.max_blocks, "block": self.block,
-                    "estimates": self.estimates, "noted": self.noted, "dropped": self.dropped}
+                    "estimates": self.estimates, "noted": self.noted, "dropped": self.dropped,
+                    "points": len(self.points)}

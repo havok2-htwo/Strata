@@ -253,7 +253,7 @@ class YieldByEst(unittest.TestCase):
         """As generate_batched: estimated at arrival, its EstRead registered (its head cut by the other reads), noted
         as its read is sent."""
         reused, rank, ch = self.est.estimate(ids)
-        credit = self.e._est_head(self.est, reused, ch)
+        credit = self.e._est_head(self.est, reused, ch, ids)
         with self.e.slot_cv:
             taints = self.e._est_taints()
             head = self.e._est_credit(ch, reused, taints)
@@ -262,8 +262,135 @@ class YieldByEst(unittest.TestCase):
 
     def entry(self, ids):
         reused, rank, ch = self.est.estimate(ids)
-        return W(rank, 0.0, True, total=len(ids), ids=ids, chain=ch, credit=self.e._est_head(self.est, reused, ch),
+        return W(rank, 0.0, True, total=len(ids), ids=ids, chain=ch, credit=self.e._est_head(self.est, reused, ch, ids),
                  est_gen=self.e.gen)
+
+    def complete(self, ids, out=1):
+        """As generate_batched: `ids` admitted, read to its end, its request done with `out` tokens (1: a max_tokens 1
+        warm-up - no prompt + output end is noted); the engine's checkpoints in it are marked."""
+        rec, ch = self.admit(ids)
+        with self.e.slot_cv:
+            self.e._est_read_end(rec, True, ch)
+        if out > 1:
+            self.est.note(list(ids) + list(range(1, out)), ch, end=True)
+        self.est.mark(ids, self.e._restore_points(ids), ch)
+        return ch
+
+    @staticmethod
+    def messages(starts, n, base):
+        """A chat prompt of `n` tokens whose messages begin (<|im_start|>) at `starts`; the other tokens from `base`."""
+        ids = list(range(base, base + n))
+        for i in starts:
+            ids[i] = StrataEngine.TURN_ID
+        return ids
+
+    # the measured prime (perf3 window 2026-12-02, arm NEW): 10,580 tokens, 24 messages - the first ends its system
+    # prompt at 3,000 (the chain root), the 24th begins at 9,000 - then the assistant header at 10,555 (its turn
+    # checkpoint: the engine restored 10,555 of 10,580 for the next request)
+    PRIME_STARTS = [0, 3000] + [3000 + 250 * i for i in range(1, 22)] + [9000, 10555]
+
+    def prime(self):
+        p = self.messages(self.PRIME_STARTS, 10580, 2000000)
+        self.assertEqual(len([i for i in p[:10555] if i == StrataEngine.TURN_ID]), 24)
+        return p
+
+    def test_a_warm_up_with_max_tokens_1_credits_its_turn_checkpoint(self):
+        """The measured bug: a 10,580-token prime (max_tokens 1) ran alone, then a cold 55K read, then a 14,991-token
+        request whose first 24 messages are the prime's.  The estimate's head was 10,496 (41 whole blocks); it ended
+        at no finished sequence (the warm-up's output is not in the next prompt), so the grid took it all: 14,991 new,
+        no give-way.  The engine restores the prime's turn checkpoint (10,555): 4,436 new - it gives way now."""
+        prime = self.prime()
+        with mock.patch.dict("os.environ", {"STRATA_MSG_CKPT_TAIL": "8192"}):
+            self.assertEqual(self.e._restore_points(prime), [3000, 10555, 9000])
+            self.complete(prime)
+        cold = list(range(3000000, 3055184))
+        self.admit(cold)                                # the cold 55K read runs
+        warm = prime[:10555] + self.messages([0], 4436, 4000000)
+        self.assertEqual(len(warm), 14991)
+        e = self.entry(warm)
+        self.assertEqual(e[0], 14991 - 10496)           # the order's estimate, as logged: est. new 4495
+        self.assertEqual(e.credit, 10555)
+        self.e.wait_lens = [e]
+        self.e.progress = (8000, len(cold))
+        self.assertEqual(self.e._entry_new(e), 4436)    # the engine's own count: 10,555 reused + 4,436 read
+        self.assertTrue(self.e._shorter_waiting(len(cold), cold))
+        self.est.points.clear()                         # before: the grid alone (10,496 - 8,192 = 2,304 at prod's grid;
+        e2 = self.entry(warm)                           # 16,384 by default: nothing)
+        self.assertEqual(e2.credit, 10496 - 8192)
+        self.assertGreater(self.e._entry_new(e2), 8192)
+        with mock.patch.object(server, "YIELD_EST_GRID", 16384):
+            self.assertEqual(self.entry(warm).credit, 0)
+
+    def test_a_head_that_branches_mid_message_stays_conservative(self):
+        """A prompt that parts from the prime inside a message counts only a checkpoint in front of where it parts:
+        no turn checkpoint (even 25 tokens before it, inside its block: the tokens to it are compared), the message
+        checkpoint only with STRATA_MSG_CKPT_TAIL, else the system prompt's root or the grid."""
+        prime = self.prime()
+        with mock.patch.dict("os.environ", {"STRATA_MSG_CKPT_TAIL": "8192"}):
+            self.complete(prime)
+        cold = list(range(3000000, 3055184))
+        self.admit(cold)
+        self.e.progress = (8000, len(cold))
+
+        def new(ids):
+            e = self.entry(ids)
+            self.e.wait_lens = [e]
+            return e, self.e._entry_new(e)
+
+        # mid message 24, 25 tokens before the turn boundary (the same 256-token block): its message checkpoint
+        b = prime[:10530] + list(range(5000000, 5004461))
+        e, n = new(b)
+        self.assertEqual((e.credit, n), (9000, len(b) - 9000))
+        self.assertGreater(n, 5000)
+        # mid message 23: the root (3,000) beats the grid (8,448 - 8,192)
+        c = prime[:8500] + list(range(5100000, 5106491))
+        e, n = new(c)
+        self.assertEqual((e.credit, n), (3000, len(c) - 3000))
+        self.assertFalse(self.e._shorter_waiting(len(cold), cold))
+        # inside the system prompt: nothing past the grid
+        d = prime[:2900] + list(range(5200000, 5212091))
+        e, n = new(d)
+        self.assertEqual(e.credit, 0)
+        self.assertEqual(n, len(d))
+        self.assertFalse(self.e._shorter_waiting(len(cold), cold))
+
+    def test_without_msg_ckpt_tail_no_message_checkpoint(self):
+        prime = self.prime()
+        with mock.patch.dict("os.environ", {"STRATA_MSG_CKPT_TAIL": ""}):
+            self.assertEqual(self.e._restore_points(prime), [3000, 10555])
+            self.complete(prime)
+        b = prime[:10530] + list(range(5000000, 5004461))
+        self.assertEqual(self.entry(b).credit, 3000)    # (10,496 - 8,192 = 2,304 < the root)
+
+    def test_a_running_read_still_cuts_a_restore_point(self):
+        """#89: a restore point is marked only once its read completed; a request sharing a read that still runs
+        past its head counts that read's head only."""
+        prime = self.prime()
+        self.complete(prime)
+        follow = prime[:10555] + self.messages([0], 20000, 6000000)
+        self.admit(follow)                              # its read runs (not completed: its own points unmarked)
+        sib = follow[:25000] + list(range(7000000, 7000300))
+        e = self.entry(sib)
+        self.e.wait_lens = [e]
+        self.assertEqual(self.e._entry_new(e), len(sib) - 10496)    # cut to the running read's head (whole blocks)
+        self.assertGreater(self.e._entry_new(e), 8192)
+
+    def test_ckpt_0_marks_the_root_only(self):
+        prime = self.prime()
+        self.assertEqual(self.e._restore_points(prime, ckpt=False), [3000])
+        with mock.patch.object(self.e, "spawn", ("x", ["--prompt-cache", "0"], None, None, None, False, None)):
+            self.assertEqual(self.e._restore_points(prime), [])
+        with mock.patch.object(self.e, "spawn", ("x", ["--prompt-cache-root", "4096"], None, None, None, False, None)):
+            self.assertEqual(self.e._restore_points(prime, ckpt=False), [])
+
+    def test_the_grid_follows_the_engines_prompt_cache_every(self):
+        with mock.patch.object(server, "YIELD_EST_GRID", None):
+            self.assertEqual(self.e._est_grid(), 16384)                 # the engine's default
+            with mock.patch.object(self.e, "spawn", ("x", ["--prompt-cache-every", "8192", "--prompt-cache", "12"],
+                                                     None, None, None, False, None)):
+                self.assertEqual(self.e._est_grid(), 8192)              # production
+        with mock.patch.object(server, "YIELD_EST_GRID", 0):
+            self.assertEqual(self.e._est_grid(), 0)
 
     def test_a_warm_ram_cached_turn_is_short(self):
         """The production case: a 104K turn whose head is in the RAM cache (an earlier turn that ended; no slot holds

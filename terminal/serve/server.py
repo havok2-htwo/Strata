@@ -558,11 +558,27 @@ YIELD_REFUSED_S = _timeout_env("STRATA_YIELD_REFUSED_S", 600.0) or 0.0
 # The credit is the estimate's head as of the request's arrival, and only for the engine process it was made for (a
 # restart drops it).  The engine restores a hybrid model's state only at a checkpoint - the end of a cached sequence,
 # a message boundary, every --prompt-cache-every fresh tokens - not at any 256-token block (TESTLOG #90: 31.9K shared,
-# 16,384 reused): a head that does not end exactly where a finished sequence (prompt + output) ended counts
-# STRATA_YIELD_EST_GRID tokens less (default 16384, the engine's --prompt-cache-every default; production 8192 may set
-# it to that; 0: no deduction).
+# 16,384 reused).  So a head counts all of it where it ends exactly where a finished sequence (prompt + output) ended;
+# else up to the deepest checkpoint an earlier read of this engine took that the prompt starts with (the turn boundary
+# - the last <|im_start|> - of a prompt read to its end, the <|im_start|> in front of its last message with
+# STRATA_MSG_CKPT_TAIL, the end of its system prompt: AdmitEstimate.mark; a warm-up with max_tokens 1 and the real
+# turn that follows it with the same messages, perf3 window 2026-12-02: 10,555 of 10,580 restored); else
+# STRATA_YIELD_EST_GRID tokens less (unset: the engine's own --prompt-cache-every from its arguments, 16384 without
+# one - production's 8192; 0: no deduction).
 YIELD_BY_EST = str(os.environ.get("STRATA_YIELD_BY_EST", "")).strip().lower() in ("1", "on", "true", "yes")
-YIELD_EST_GRID = max(0, int(os.environ.get("STRATA_YIELD_EST_GRID", "16384") or 0))
+
+
+def _msg_ckpt_tail(v) -> int:
+    """The engine's STRATA_MSG_CKPT_TAIL as msg_ckpt_tail_parse reads it: a positive integer, at most 1 << 20; else 0."""
+    try:
+        n = int(str(v).strip()) if v is not None else 0
+    except ValueError:
+        return 0
+    return 0 if n <= 0 else min(n, 1 << 20)
+
+
+_grid_env = str(os.environ.get("STRATA_YIELD_EST_GRID", "")).strip()
+YIELD_EST_GRID = max(0, int(_grid_env)) if _grid_env.lstrip("-").isdigit() else None   # None: the engine's grid
 # the aborted reads kept (oldest dropped first, with a log line; /v1/load admit_by_new.yield_by_est counts them)
 YIELD_EST_ABORTED_MAX = max(1, int(os.environ.get("STRATA_YIELD_EST_ABORTED_MAX", "512") or 512))
 # STRATA_READ_RR_Q=<tokens> (opt-in; unset or 0: off; needs STRATA_YIELD_SHORT and the engine's read_yield=1): two
@@ -2771,20 +2787,88 @@ class StrataEngine:
         e.held = (key, v)
         return v
 
-    def _est_head(self, est, reused: int, ch: list[int] | None) -> int:
-        """STRATA_YIELD_BY_EST: the part of the estimate's head (`reused` tokens of a prompt with chain `ch`) the
-        engine can restore: all of it where it ends at a finished sequence's last whole block (AdmitEstimate.at_end:
-        the conversation cache holds that sequence to its end), else STRATA_YIELD_EST_GRID tokens less - the engine
-        restores a hybrid model's state only at a checkpoint, at most that far apart (--prompt-cache-every)."""
+    def _engine_arg(self, flag: str, default: int) -> int:
+        """An integer engine argument this engine was started with (`flag N`), else `default`."""
+        args = list((getattr(self, "spawn", None) or ((), ()))[1] or ())
+        for i, a in enumerate(args[:-1]):
+            if str(a) == flag:
+                try:
+                    return int(str(args[i + 1]).strip())
+                except ValueError:
+                    break
+        return default
+
+    def _est_grid(self) -> int:
+        """STRATA_YIELD_BY_EST: the tokens a head that ends at no known restore point counts less - STRATA_YIELD_EST_GRID,
+        unset: the engine's --prompt-cache-every (its periodic checkpoints are at most that far apart; 16384 its
+        default, production 8192)."""
+        if YIELD_EST_GRID is not None:
+            return YIELD_EST_GRID
+        return max(0, self._engine_arg("--prompt-cache-every", 16384))
+
+    def _restore_points(self, ids, ckpt: bool = True) -> list[int]:
+        """STRATA_YIELD_BY_EST: where the engine checkpoints a prompt `ids` it reads to its end (generate.cpp's cuts
+        with a checkpoint): the turn boundary - the last <|im_start|> (--turn-token), whose checkpoint the next turn
+        of the chat restores, 10,555 of a 10,580-token prompt - (`ckpt` False: a "strata_checkpoint": false request,
+        ckpt=0: none); with STRATA_MSG_CKPT_TAIL=N the <|im_start|> in front of the last message when that is at most N
+        tokens and the prefix at least 8192 (message_boundary.hpp); the end of the system prompt - the first
+        <|im_start|> past token 0 - when it is --prompt-cache-root (2048) tokens or more (the pinned chain root).  The
+        periodic checkpoints (every --prompt-cache-every tokens from where the read resumed) are not known here: the
+        grid rule covers them.  (#458 --tail-role-token puts the turn checkpoint in front of a short trailing effort
+        turn instead: a later prompt that shared that turn too would be credited at most that short turn too much.)"""
+        turn = self._engine_arg("--turn-token", self.TURN_ID)
+        if turn < 0 or self._engine_arg("--prompt-cache", 1) <= 0:
+            return []
+        n = len(ids)
+        last = -1
+        for i in range(n - 1, 0, -1):
+            if ids[i] == turn:
+                last = i
+                break
+        if last <= 0:
+            return []
+        out = []
+        root_min = self._engine_arg("--prompt-cache-root", 2048)
+        if root_min > 0:
+            for i in range(1, last):
+                if ids[i] == turn:
+                    if i >= root_min:
+                        out.append(i)
+                    break
+        if ckpt:
+            out.append(last)
+            env = (getattr(self, "spawn", None) or (None,) * 5)[4] or {}
+            tail = _msg_ckpt_tail(env.get("STRATA_MSG_CKPT_TAIL", os.environ.get("STRATA_MSG_CKPT_TAIL")))
+            if tail > 0:
+                for i in range(last - 1, 0, -1):
+                    if last - i > tail:
+                        break
+                    if ids[i] == turn:
+                        if i >= 8192:
+                            out.append(i)
+                        break
+        return out
+
+    def _est_head(self, est, reused: int, ch: list[int] | None, ids=None) -> int:
+        """STRATA_YIELD_BY_EST: the part of the prompt `ids` (chain `ch`; `reused`: the estimate's head) the engine can
+        restore: all of the head where it ends at a finished sequence's last whole block (AdmitEstimate.at_end: the
+        conversation cache holds that sequence to its end); else the deepest checkpoint of an earlier read it starts
+        with (AdmitEstimate.restorable: _restore_points of a prompt read to its end - up to its turn boundary, which
+        may lie past the head's whole blocks) or the head less _est_grid (a periodic checkpoint is at most that far
+        back), whichever is more."""
         reused = int(reused)
         if est is None or ch is None or reused <= 0:
             return 0
+        grid = self._est_grid()
         try:
-            if YIELD_EST_GRID <= 0 or est.at_end(ch, reused):
+            if grid <= 0 or est.at_end(ch, reused):
                 return reused
+            p = est.restorable(ids, ch, reused) if ids is not None else 0
         except Exception:
             return 0
-        return max(0, reused - YIELD_EST_GRID)
+        if ids is not None:
+            p = min(p, len(ids) - 1)
+        return max(p, reused - grid, 0)
 
     def _est_taints(self) -> list:
         """STRATA_YIELD_BY_EST (the caller holds slot_cv): the reads whose noted blocks may not be cached (EstRead):
@@ -2846,7 +2930,7 @@ class StrataEngine:
                         d += 1
                     if d >= len(ach):                   # its whole noted prompt is read now
                         continue
-                    nr = EstRead(a.gen, max(a.reused, d * block - YIELD_EST_GRID), ach, block, d * block)
+                    nr = EstRead(a.gen, max(a.reused, d * block - self._est_grid()), ach, block, d * block)
                     if nr.h is not None:
                         keep.append(nr)
                 if changed:
@@ -3115,7 +3199,7 @@ class StrataEngine:
         by_new = est is not None                        # (the #656 give-way below compares the same estimate)
         # STRATA_YIELD_BY_EST: the head the give-way may count (checkpoint-rounded) and the engine process it is for
         est_gen = est.gen if by_new else None
-        est_credit = self._est_head(est, len(prompt) - rank, est_chain) if (by_new and YIELD_BY_EST) else 0
+        est_credit = self._est_head(est, len(prompt) - rank, est_chain, prompt) if (by_new and YIELD_BY_EST) else 0
         arrived_at = time.monotonic()                   # (STRATA_ADMIT_BY_NEW: its first arrival)
         noted = threading.Lock()
         # STRATA_YIELD_BY_EST: this request's EstRead from its noting on ("rec"), and whether its `finally` ran
@@ -3741,6 +3825,13 @@ class StrataEngine:
                     self.gen == born and est.gen == born):                   # (after the lines are given back; not after a restart)
                 try:                                    # STRATA_ADMIT_BY_NEW: the next turn starts with these
                     est.note(list(ids) + out[:-1], est_chain, end=True)
+                except Exception:
+                    pass
+            if (YIELD_BY_EST and est is not None and est_chain is not None and out and same and
+                    est.gen == born):                   # STRATA_YIELD_BY_EST: its prompt was read to its end: the
+                try:                                    # engine's checkpoints in it (a max_tokens 1 warm-up's too)
+                    est.mark(ids, self._restore_points(ids, (sampling or {}).get("strata_checkpoint") is not False),
+                             est_chain)
                 except Exception:
                     pass
             if admit_wait:
@@ -6815,7 +6906,7 @@ class Service:
                 d = getattr(e, "__dict__", {})
                 extra["admit_by_new"]["yield_by_est"] = {
                     "reads": len(d.get("est_reads", ()) or ()), "aborted": len(d.get("est_aborted", ()) or ()),
-                    "aborted_dropped": int(d.get("est_aborted_dropped", 0)), "grid": YIELD_EST_GRID}
+                    "aborted_dropped": int(d.get("est_aborted_dropped", 0)), "grid": e._est_grid()}
         return {**extra, "load_pct": round(100 * load), "level": level, "would_wait": would_wait, "image_alone": exclusive,
                 "loaded": loaded,
                 "slots": {"total": total, "busy": running, "decoding": decoding, "reading_prompt": running - decoding,
