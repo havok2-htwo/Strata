@@ -17870,7 +17870,7 @@ int main(int argc, char** argv) {
             park_threads.start(n, park_capture_job);
             apark.t0 = Clock::now();   // (age from the workers' release: start waits for the round before first)
             if (park_threads.last_start_wait_ms() >= 0.1)
-                std::fprintf(stderr, "strata serve: park threads: start_wait_ms=%.2f site=capture\n",
+                std::fprintf(stderr, "strata serve: park threads: start_wait_ms=%.2f site=slot_chain\n",
                              park_threads.last_start_wait_ms());
         };
         // after a request: start the capture of what the main sessions hold, if a park may want it.  Whatever keeps it
@@ -18023,7 +18023,8 @@ int main(int argc, char** argv) {
                 park_threads.wait();
                 apark.pending = false;
                 const double settle_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
-                std::fprintf(stderr, "strata serve: slot chain: settle_wait_ms=%.2f slot=%d\n", settle_ms, apark.slot);
+                std::fprintf(stderr, "strata serve: slot chain: settle_wait_ms=%.2f age_ms=%.1f slot=%d\n", settle_ms,
+                             std::chrono::duration<double, std::milli>(tw - apark.t0).count(), apark.slot);
                 const int b = apark.slot;
                 bool complete = !apark.parts.empty();
                 for (size_t k = 0; k < apark.parts.size(); ++k) complete = complete && apark.ok[k] && !apark.thrown[k];
