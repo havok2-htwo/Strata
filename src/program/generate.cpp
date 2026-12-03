@@ -17805,12 +17805,17 @@ int main(int argc, char** argv) {
             apark.reuse.clear();
             park_threads.start(1, [trash](size_t) {
                 const auto td = std::chrono::steady_clock::now();
-                size_t bytes = 0;
-                for (const auto& p : trash->first) bytes += p.bytes();
+                size_t bytes = 0, ckpt_bytes = 0, reuse_bytes = 0;
+                for (const auto& p : trash->first) {
+                    bytes += p.bytes();
+                    for (const auto& c : p.checkpoints) ckpt_bytes += c.bytes();
+                }
+                for (const auto& r : trash->second) reuse_bytes += r.bytes();
                 trash->first.clear();
                 trash->second.clear();
-                std::fprintf(stderr, "strata serve: conversation cache: discard_ms=%.2f bytes=%zu\n",
-                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count(), bytes);
+                std::fprintf(stderr, "strata serve: conversation cache: discard_ms=%.2f bytes=%zu ckpt_bytes=%zu reuse_bytes=%zu\n",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count(),
+                             bytes, ckpt_bytes, reuse_bytes);
             });
         };
         // STRATA_SLOT_PARK, after an admission whose slot parks the conversation: copy the chain its prompt was read
@@ -17862,8 +17867,8 @@ int main(int argc, char** argv) {
             }
             apark.cancel.store(false);
             apark.pending = true;
-            apark.t0 = Clock::now();
             park_threads.start(n, park_capture_job);
+            apark.t0 = Clock::now();   // (age from the workers' release: start waits for the round before first)
             if (park_threads.last_start_wait_ms() >= 0.1)
                 std::fprintf(stderr, "strata serve: park threads: start_wait_ms=%.2f site=capture\n",
                              park_threads.last_start_wait_ms());
@@ -17990,8 +17995,8 @@ int main(int argc, char** argv) {
             apark.cancel.store(false);
             apark.pending = true;
             apark.slot = -1;
-            apark.t0 = Clock::now();
             park_threads.start(n, park_capture_job);
+            apark.t0 = Clock::now();   // (age from the workers' release: start waits for the round before first)
             if (park_threads.last_start_wait_ms() >= 0.1)
                 std::fprintf(stderr, "strata serve: park threads: start_wait_ms=%.2f site=capture\n",
                              park_threads.last_start_wait_ms());
