@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -185,9 +186,14 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
 /// COPIED, so `checks` stays as it is: a capture that runs beside the serve loop (STRATA_PARK_CAPTURE) reads the chain
 /// while the loop may read it too.  Without a split (stages == 0) every checkpoint as it is.  `without_slot_turn`:
 /// the ones marked slot_turn are left out (STRATA_SLOT_PARK: the chain a batch slot's image takes along).
+/// `cancel` (STRATA_PARK_CKPT_CANCEL): looked at before each checkpoint of a split chain; once it is set the copy
+/// stops, `*cancelled` says so and what was copied so far is returned (the caller drops it - a part of a chain is
+/// never used).  Without a split the copy is not stopped.
 inline std::vector<ConversationCheckpoint> conversation_checkpoints_stage_copy(
-        const std::vector<ConversationCheckpoint>& checks, size_t stages, size_t k, bool without_slot_turn = false) {
+        const std::vector<ConversationCheckpoint>& checks, size_t stages, size_t k, bool without_slot_turn = false,
+        const std::atomic<bool>* cancel = nullptr, bool* cancelled = nullptr) {
     std::vector<ConversationCheckpoint> out;
+    if (cancelled) *cancelled = false;
     if (stages == 0) {
         if (!without_slot_turn) {
             out = checks;
@@ -206,6 +212,10 @@ inline std::vector<ConversationCheckpoint> conversation_checkpoints_stage_copy(
     out.reserve(whole);
     for (const auto& c : checks) {
         if (c.stage_parts.size() != stages || (without_slot_turn && c.slot_turn)) continue;
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            if (cancelled) *cancelled = true;
+            return out;
+        }
         const ConversationCheckpoint& state = k == 0 ? c : c.stage_parts[k - 1];
         ConversationCheckpoint part;
         part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned; part.slot_turn = c.slot_turn;

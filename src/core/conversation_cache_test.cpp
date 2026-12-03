@@ -653,6 +653,28 @@ int main() {
         for (size_t j = 0; all && j < whole.size(); ++j) all = conversation_checkpoint_same(whole[j], chain[j]);
         check(all, "no layer split: every checkpoint as it is");
 
+        // STRATA_PARK_CKPT_CANCEL: a cancelled copy stops before the next checkpoint and says so; not cancelled it is
+        // the plain copy
+        {
+            std::atomic<bool> stop{false};
+            bool cancelled = true;
+            const auto run = conversation_checkpoints_stage_copy(chain, 2, 1, false, &stop, &cancelled);
+            const auto plain = conversation_checkpoints_stage_copy(chain, 2, 1);
+            bool same = !cancelled && run.size() == plain.size();
+            for (size_t j = 0; same && j < run.size(); ++j) same = conversation_checkpoint_same(run[j], plain[j]);
+            check(same, "cancel flag not set: the plain copy");
+            stop.store(true);
+            for (size_t k = 0; k <= 2; ++k) {
+                const auto cut = conversation_checkpoints_stage_copy(chain, 2, k, false, &stop, &cancelled);
+                check(cancelled && cut.empty(), "cancel flag set: nothing copied, cancelled reported");
+            }
+            const auto nosplit = conversation_checkpoints_stage_copy(chain, 0, 0, false, &stop, &cancelled);
+            check(!cancelled && nosplit.size() == chain.size(), "no layer split: the copy is not stopped");
+            bool kept2 = chain.size() == before.size();
+            for (size_t j = 0; kept2 && j < chain.size(); ++j) kept2 = conversation_checkpoint_same(chain[j], before[j]);
+            check(kept2, "a cancelled copy leaves the chain as it was");
+        }
+
         // STRATA_SLOT_PARK: the chain a slot's image takes along leaves out the turn checkpoints of earlier slot images
         chain[2].slot_turn = true;
         for (size_t k = 0; k <= 2; ++k) {

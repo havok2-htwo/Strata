@@ -17717,13 +17717,28 @@ int main(int argc, char** argv) {
         // (park_capture_start ordered every write of the state before it); the checkpoints are the stage's list as
         // conversation_checkpoints_split gives it to a park, copied (the loop keeps reading `checks`, nothing writes it
         // while the capture runs)
+        // STRATA_PARK_CKPT_CANCEL=1: a capture for the cache (not a slot's chain) stops copying the checkpoints once it
+        // is cancelled - a cancelled capture is dropped whole (park_capture_take, !due), so the rest of the copy was
+        // only waited for.  The order (checkpoints, then K/V) and the time the job reads `checks` stay as they are
+        static const bool park_ckpt_cancel = [] {
+            const char* e = std::getenv("STRATA_PARK_CKPT_CANCEL");
+            return e && e[0] == '1';
+        }();
         const std::function<void(size_t)> park_capture_job = [&](size_t k) {
             try {
                 const auto t = Clock::now();
                 const strata::core::OnDevice on(apark.dev[k]);
                 const size_t n_st = stages.size();
-                std::vector<ConvCheckpoint> mine = strata::core::conversation_checkpoints_stage_copy(checks, n_st, k,
-                                                                                                    apark.slot >= 0);
+                bool ckpt_cancelled = false;
+                std::vector<ConvCheckpoint> mine = strata::core::conversation_checkpoints_stage_copy(
+                    checks, n_st, k, apark.slot >= 0, park_ckpt_cancel && apark.slot < 0 ? &apark.cancel : nullptr,
+                    &ckpt_cancelled);
+                if (ckpt_cancelled) {   // as a cancelled K/V capture: not complete, nothing of it is kept
+                    apark.ok[k] = 0;
+                    mine.clear();
+                    apark.ms[k] = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+                    return;
+                }
                 if (apark.slot >= 0) {   // STRATA_SLOT_PARK: the chain only (host memory; nothing read on the device)
                     apark.parts[k].checkpoints = std::move(mine);
                     apark.ok[k] = 1;
@@ -17953,8 +17968,12 @@ int main(int argc, char** argv) {
         // are the ones the admission copied from the main sessions, which held them below it
         auto slot_chain_settle = [&]() {
             if (apark.pending && apark.slot >= 0) {
+                const auto tw = Clock::now();
                 park_threads.wait();
                 apark.pending = false;
+                const double settle_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
+                if (settle_ms >= 1.0)
+                    std::fprintf(stderr, "strata serve: slot chain: settle_wait_ms=%.1f slot=%d\n", settle_ms, apark.slot);
                 const int b = apark.slot;
                 bool complete = !apark.parts.empty();
                 for (size_t k = 0; k < apark.parts.size(); ++k) complete = complete && apark.ok[k] && !apark.thrown[k];
@@ -18026,11 +18045,16 @@ int main(int argc, char** argv) {
             // nothing writes the main sessions between the capture's start and here: the same tokens say so
             const bool same = live_ok && apark.live == live && apark.live_imgs == live_imgs && apark.cvec == cvec_cached;
             if (!due) {
-                if (complete && same && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                const bool kept = complete && same && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr;
+                if (kept) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;
                     for (size_t k = 1; k < n; ++k) stage_kv.push_back(std::move(apark.parts[k].kv));
                     conversations.retain(std::move(apark.parts[0].kv), (int64_t) live.size(), std::move(stage_kv), live);
                 }
+                // the wait a cancelled capture costs (all slots stand: nothing pumps the decode windows meanwhile)
+                if (wait_ms >= 1.0)
+                    std::fprintf(stderr, "strata serve: conversation cache: capture stopped; cancel_wait_ms=%.1f capture_ms=%.1f complete=%d kept=%d ckpt_cancel=%d\n",
+                                 wait_ms, capture_ms, complete ? 1 : 0, kept ? 1 : 0, park_ckpt_cancel ? 1 : 0);
                 park_capture_discard();
                 return true;
             }
