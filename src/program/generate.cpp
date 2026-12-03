@@ -13499,6 +13499,7 @@ int main(int argc, char** argv) {
             std::vector<char> ok;
             std::vector<size_t> reused;
             std::vector<double> ms;
+            std::vector<char> ckpt_cut;           ///< per stage: its checkpoint copy stopped at the cancel (STRATA_PARK_CKPT_CANCEL)
             std::vector<std::exception_ptr> thrown;
             std::vector<void*> staging;           ///< per stage: two pinned blocks of kParkStaging bytes
             Clock::time_point t0;
@@ -17735,8 +17736,13 @@ int main(int argc, char** argv) {
                     &ckpt_cancelled);
                 if (ckpt_cancelled) {   // as a cancelled K/V capture: not complete, nothing of it is kept
                     apark.ok[k] = 0;
-                    mine.clear();
+                    apark.ckpt_cut[k] = 1;
+                    // the timer stops where a cancelled K/V capture's does (before its buffers go); the partial copy
+                    // and the reuse buffer the save would have taken over are freed here, before the join, as there
                     apark.ms[k] = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+                    mine.clear();
+                    mine.shrink_to_fit();
+                    { strata::core::ConversationKvReuse drop = std::move(apark.reuse[k]); }
                     return;
                 }
                 if (apark.slot >= 0) {   // STRATA_SLOT_PARK: the chain only (host memory; nothing read on the device)
@@ -17819,6 +17825,7 @@ int main(int argc, char** argv) {
                 apark.ok.assign(n, 0);
                 apark.reused.assign(n, 0);
                 apark.ms.assign(n, 0.0);
+                apark.ckpt_cut.assign(n, 0);
                 apark.thrown.assign(n, nullptr);
             } catch (const std::bad_alloc&) {
                 apark.parts.clear();
@@ -17936,6 +17943,7 @@ int main(int argc, char** argv) {
                 apark.ok.assign(n, 0);
                 apark.reused.assign(n, 0);
                 apark.ms.assign(n, 0.0);
+                apark.ckpt_cut.assign(n, 0);
                 apark.thrown.assign(n, nullptr);
                 std::vector<strata::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
                 stage_reuse.resize(n_st);
@@ -17972,8 +17980,7 @@ int main(int argc, char** argv) {
                 park_threads.wait();
                 apark.pending = false;
                 const double settle_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
-                if (settle_ms >= 1.0)
-                    std::fprintf(stderr, "strata serve: slot chain: settle_wait_ms=%.1f slot=%d\n", settle_ms, apark.slot);
+                std::fprintf(stderr, "strata serve: slot chain: settle_wait_ms=%.2f slot=%d\n", settle_ms, apark.slot);
                 const int b = apark.slot;
                 bool complete = !apark.parts.empty();
                 for (size_t k = 0; k < apark.parts.size(); ++k) complete = complete && apark.ok[k] && !apark.thrown[k];
@@ -18051,10 +18058,13 @@ int main(int argc, char** argv) {
                     for (size_t k = 1; k < n; ++k) stage_kv.push_back(std::move(apark.parts[k].kv));
                     conversations.retain(std::move(apark.parts[0].kv), (int64_t) live.size(), std::move(stage_kv), live);
                 }
-                // the wait a cancelled capture costs (all slots stand: nothing pumps the decode windows meanwhile)
-                if (wait_ms >= 1.0)
-                    std::fprintf(stderr, "strata serve: conversation cache: capture stopped; cancel_wait_ms=%.1f capture_ms=%.1f complete=%d kept=%d ckpt_cancel=%d\n",
-                                 wait_ms, capture_ms, complete ? 1 : 0, kept ? 1 : 0, park_ckpt_cancel ? 1 : 0);
+                // the wait a cancelled capture costs (all slots stand: nothing pumps the decode windows meanwhile);
+                // every one, also the fast ones (the median needs them).  cut: stages whose checkpoint copy stopped
+                // early; retain: retain() was called (the cache budget may still drop it)
+                size_t cut = 0;
+                for (size_t k = 0; k < n && k < apark.ckpt_cut.size(); ++k) cut += apark.ckpt_cut[k] ? 1 : 0;
+                std::fprintf(stderr, "strata serve: conversation cache: capture stopped; cancel_wait_ms=%.2f capture_ms=%.1f complete=%d retain=%d cut=%zu/%zu ckpt_cancel=%d\n",
+                             wait_ms, capture_ms, complete ? 1 : 0, kept ? 1 : 0, cut, n, park_ckpt_cancel ? 1 : 0);
                 park_capture_discard();
                 return true;
             }
