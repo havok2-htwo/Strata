@@ -17725,6 +17725,14 @@ int main(int argc, char** argv) {
             const char* e = std::getenv("STRATA_PARK_CKPT_CANCEL");
             return e && e[0] == '1';
         }();
+        // STRATA_PARK_FREE_DEFER=1: a cancelled capture's checkpoint copy (partial or whole) is not freed on its worker
+        // before the join but goes with the capture's parts to park_capture_discard, which frees them on a park thread
+        // after the wait (the next ParkThreads::start waits for that round).  Nothing reads the checkpoints of a part
+        // whose ok is 0: every caller discards them
+        static const bool park_free_defer = [] {
+            const char* e = std::getenv("STRATA_PARK_FREE_DEFER");
+            return e && e[0] == '1';
+        }();
         const std::function<void(size_t)> park_capture_job = [&](size_t k) {
             try {
                 const auto t = Clock::now();
@@ -17740,9 +17748,14 @@ int main(int argc, char** argv) {
                     // the timer stops where a cancelled K/V capture's does (before its buffers go); the partial copy
                     // and the reuse buffer the save would have taken over are freed here, before the join, as there
                     apark.ms[k] = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
-                    mine.clear();
-                    mine.shrink_to_fit();
-                    { strata::core::ConversationKvReuse drop = std::move(apark.reuse[k]); }
+                    apark.why[k] = "cancelled";
+                    if (park_free_defer) {
+                        apark.parts[k].checkpoints = std::move(mine);
+                    } else {
+                        mine.clear();
+                        mine.shrink_to_fit();
+                        { strata::core::ConversationKvReuse drop = std::move(apark.reuse[k]); }
+                    }
                     return;
                 }
                 if (apark.slot >= 0) {   // STRATA_SLOT_PARK: the chain only (host memory; nothing read on the device)
@@ -17766,7 +17779,7 @@ int main(int argc, char** argv) {
                              : (!mtp_first && k == n_st ? &mtp.kv_state() : nullptr);
                 apark.ok[k] = strata::core::conversation_snapshot_save(apark.parts[k], view, k == 0 ? ss : stages[k - 1]->ss,
                                   g, draft, apark.why[k], std::move(apark.reuse[k]), &apark.reused[k], how);
-                if (apark.ok[k]) apark.parts[k].checkpoints = std::move(mine);
+                if (apark.ok[k] || park_free_defer) apark.parts[k].checkpoints = std::move(mine);
                 apark.ms[k] = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
             } catch (...) {
                 apark.thrown[k] = std::current_exception();
