@@ -2722,7 +2722,9 @@ public:
     }
     void start(size_t n, std::function<void(size_t)> job) {
         if (n == 0) return;
+        const auto tw = std::chrono::steady_clock::now();
         wait();   // (the round before, if nobody waited for it: one that only frees memory)
+        last_start_wait_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
         {
             std::lock_guard<std::mutex> lk(mu_);
             while (threads_.size() < n) {
@@ -2741,6 +2743,8 @@ public:
         done_.wait(lk, [&] { return pending_ == 0; });
         job_ = nullptr;
     }
+    /// how long the last start() waited for the round before (a discard that frees a dropped capture, mostly)
+    double last_start_wait_ms() const { return last_start_wait_ms_; }
 private:
     void loop(size_t k) {
         strata::platform::name_this_thread("strata-park", (int) k);
@@ -2766,6 +2770,7 @@ private:
     size_t n_ = 0, pending_ = 0;
     uint64_t round_ = 0;
     bool stop_ = false;
+    double last_start_wait_ms_ = 0.0;
 };
 
 /// STRATA_SLOT_PARK: one persistent thread per stage device; submit() queues job(k) for every thread k and returns at
@@ -13799,6 +13804,8 @@ int main(int argc, char** argv) {
                         }
                     });
                     park_threads.wait();
+                    if (park_threads.last_start_wait_ms() >= 0.1)
+                        std::fprintf(stderr, "strata serve: park threads: start_wait_ms=%.2f site=park\n", park_threads.last_start_wait_ms());
                     for (size_t k = 0; k < n; ++k)
                         if (thrown[k]) std::rethrow_exception(thrown[k]);
                     for (size_t k = 0; k < n; ++k)
@@ -17796,7 +17803,15 @@ int main(int argc, char** argv) {
                 std::move(apark.parts), std::move(apark.reuse));
             apark.parts.clear();
             apark.reuse.clear();
-            park_threads.start(1, [trash](size_t) { trash->first.clear(); trash->second.clear(); });
+            park_threads.start(1, [trash](size_t) {
+                const auto td = std::chrono::steady_clock::now();
+                size_t bytes = 0;
+                for (const auto& p : trash->first) bytes += p.bytes();
+                trash->first.clear();
+                trash->second.clear();
+                std::fprintf(stderr, "strata serve: conversation cache: discard_ms=%.2f bytes=%zu\n",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count(), bytes);
+            });
         };
         // STRATA_SLOT_PARK, after an admission whose slot parks the conversation: copy the chain its prompt was read
         // with (the complete checkpoints of `checks`, not a slot turn one) for the slot's image, beside the slots on the
@@ -17849,6 +17864,9 @@ int main(int argc, char** argv) {
             apark.pending = true;
             apark.t0 = Clock::now();
             park_threads.start(n, park_capture_job);
+            if (park_threads.last_start_wait_ms() >= 0.1)
+                std::fprintf(stderr, "strata serve: park threads: start_wait_ms=%.2f site=capture\n",
+                             park_threads.last_start_wait_ms());
         };
         // after a request: start the capture of what the main sessions hold, if a park may want it.  Whatever keeps it
         // from running beside the slots leaves it to the park at the next request, as without the switch.
@@ -17974,13 +17992,20 @@ int main(int argc, char** argv) {
             apark.slot = -1;
             apark.t0 = Clock::now();
             park_threads.start(n, park_capture_job);
+            if (park_threads.last_start_wait_ms() >= 0.1)
+                std::fprintf(stderr, "strata serve: park threads: start_wait_ms=%.2f site=capture\n",
+                             park_threads.last_start_wait_ms());
         };
         // stop a capture and drop it (#879's flush, VRAM, SAVE / RESTORE: they change what it reads)
         auto park_capture_drop = [&]() {
             if (!apark.pending) return;
+            const auto tw = Clock::now();
             apark.cancel.store(true);
             park_threads.wait();
             apark.pending = false;
+            std::fprintf(stderr, "strata serve: conversation cache: capture dropped; drop_wait_ms=%.2f age_ms=%.1f\n",
+                         std::chrono::duration<double, std::milli>(Clock::now() - tw).count(),
+                         std::chrono::duration<double, std::milli>(tw - apark.t0).count());
             park_capture_discard();
         };
         // STRATA_SLOT_PARK, at a request before anything else reads the slots or the cache: the chain of the last
@@ -18076,8 +18101,8 @@ int main(int argc, char** argv) {
                 // early; retain: retain() was called (the cache budget may still drop it)
                 size_t cut = 0;
                 for (size_t k = 0; k < n && k < apark.ckpt_cut.size(); ++k) cut += apark.ckpt_cut[k] ? 1 : 0;
-                std::fprintf(stderr, "strata serve: conversation cache: capture stopped; cancel_wait_ms=%.2f capture_ms=%.1f complete=%d retain=%d cut=%zu/%zu ckpt_cancel=%d\n",
-                             wait_ms, capture_ms, complete ? 1 : 0, kept ? 1 : 0, cut, n, park_ckpt_cancel ? 1 : 0);
+                std::fprintf(stderr, "strata serve: conversation cache: capture stopped; cancel_wait_ms=%.2f age_ms=%.1f capture_ms=%.1f complete=%d retain=%d cut=%zu/%zu ckpt_cancel=%d\n",
+                             wait_ms, std::chrono::duration<double, std::milli>(tw - apark.t0).count(), capture_ms, complete ? 1 : 0, kept ? 1 : 0, cut, n, park_ckpt_cancel ? 1 : 0);
                 park_capture_discard();
                 return true;
             }
