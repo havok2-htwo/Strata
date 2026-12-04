@@ -164,6 +164,13 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, S
 // `queued`: the copies are only queued (the private copy stream), and the caller synchronizes the device after too.
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
                                   const ModelGeometry& g, std::string& error, bool queued = false);
+// Diagnostic read-back (STRATA_SLOT_GIVEBACK_VERIFY): whether the session's running state holds the checkpoint's
+// bytes as conversation_checkpoint_restore writes them (GDN, PLE history, the indexer's tail / dead / block
+// positions, ple_prev).  Not the pooled row the restore also writes (the K/V image's pooled part covers it when a
+// K/V restore follows).  The caller synchronizes the device before; nothing is written.  false with `error` on a
+// difference or a failed transfer.
+bool conversation_checkpoint_verify(const ConversationCheckpoint& checkpoint, const SessionState& session,
+                                    const ModelGeometry& g, std::string& error);
 
 struct ConversationView {
     const std::vector<int32_t>& ids;

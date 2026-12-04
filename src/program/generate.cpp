@@ -16089,6 +16089,28 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_SLOT_COPY_DIRECT");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
+        // STRATA_SLOT_GIVEBACK_DIRECT=1 (L5, with STRATA_SLOT_COPY_DIRECT): a give-back from one of the slot's
+        // checkpoints (its turn checkpoint or a chain checkpoint: copy_from_slot's `at`) goes through direct_slot_copy
+        // too - the checkpoint's running state restored as before, then the slot's K/V cells [0, the checkpoint)
+        // device to device instead of the host image round trip (~100 ms + 9 ms/ktok).  The same bytes into the same
+        // places in the same order (conversation_kv_copy is conversation_kv_save + conversation_kv_restore without the
+        // image).  Default 0: the host path, as before.
+        // STRATA_SLOT_GIVEBACK_VERIFY=1 (with it): after such a copy, the host path's save of each slot K/V layer is
+        // compared with the main session's bytes and the checkpoint with its running state ('giveback verify: ok/ERR');
+        // on ERR the host path runs, so the request goes on from today's state.
+        // The variable set at all (also =0) adds path= / copy_ms= to the give-back line (the A/B's arms log alike).
+        static const bool slot_giveback_direct = [] {
+            const char* v = std::getenv("STRATA_SLOT_GIVEBACK_DIRECT");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool slot_giveback_verify = [] {
+            const char* v = std::getenv("STRATA_SLOT_GIVEBACK_VERIFY");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool slot_giveback_log = std::getenv("STRATA_SLOT_GIVEBACK_DIRECT") != nullptr;
+        // the last copy_from_slot's path ("direct" or "host") and its session copy's time (the give-back line's)
+        const char* giveback_path = "host";
+        double giveback_copy_ms = 0;
         // --vision with --batch: queue the copy of the main region of device k's M-RoPE table (the admitted request's
         // positions, the decode tail included: the whole region) into slot b's region, on the device's default stream.
         // The callers synchronise the device after it (each device's last cudaDeviceSynchronize, or sync_all), so it
@@ -16100,8 +16122,10 @@ int main(int argc, char** argv) {
                    cudaMemcpyAsync(tab + (size_t) strata::program::mrope_regions::slot_base(b, mrope_stride) * 3, tab,
                                    rows * 3 * sizeof(int32_t), cudaMemcpyDeviceToDevice, 0) == cudaSuccess;
         };
+        // `at` (STRATA_SLOT_GIVEBACK_DIRECT, slot -> main only, `ids` = its ids): each stage's running state comes from
+        // the checkpoint (its stage part past stage 0) instead of the slot, as copy_from_slot's host path restores it
         auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e,
-                                    bool region = false) -> bool {
+                                    bool region = false, const ConvCheckpoint* at = nullptr) -> bool {
             const int64_t upto = (int64_t) ids.size();
             auto sync_all = [&]() {
                 bool ok = true;
@@ -16123,7 +16147,12 @@ int main(int argc, char** argv) {
                 strata::core::SessionState& from = into_slot ? main_ss : slot_ss;
                 strata::core::SessionState& to = into_slot ? slot_ss : main_ss;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (!strata::core::conversation_checkpoint_copy(from, to, ids, g, e, queued)) return failed();
+                // (a checkpoint: the restore of the host path, before the K/V as there - the K/V's pooled part then
+                // overwrites the pooled row the restore writes, in both paths; the restore synchronizes this device)
+                if (at != nullptr ? !strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1],
+                                                                                   to, g, e)
+                                  : !strata::core::conversation_checkpoint_copy(from, to, ids, g, e, queued))
+                    return failed();
                 for (int64_t j = 0; j < from.qsa_alloc; ++j)
                     if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
                                                             to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, queued))
@@ -16226,9 +16255,9 @@ int main(int argc, char** argv) {
             if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
             return at == nullptr || strata::core::conversation_checkpoint_restore(*at, ss, g, e);   // (the checkpoint's running state)
 #endif
-            if (slot_copy_direct && at == nullptr) {
-                if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
-            } else
+            // the host path: per stage the checkpoint's running state (or the slot's, through a host image), then each
+            // QSA layer's K/V [0, upto) through a host image
+            auto host_from_slot = [&]() -> bool {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                 strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
@@ -16253,6 +16282,65 @@ int main(int argc, char** argv) {
                         return false;
                 }
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+            }
+            return true;
+            };
+            // STRATA_SLOT_GIVEBACK_VERIFY: the direct copy from `at` against the host path - per stage the checkpoint's
+            // running state in the main session, and per QSA layer the slot's K/V saved as the host path saves it
+            // (into a scratch image) against the main session's bytes (conversation_kv_verify: the authoritative
+            // pools and a ring's resident pages).  Reads only.  false: a difference (logged), or a read that failed.
+            auto giveback_verify = [&]() -> bool {   // (slot b, from `at`, cells [0, upto))
+                const ConvCheckpoint& c = *at;
+                const auto v0 = Clock::now();
+                std::string ve;
+                size_t layers = 0;
+                bool ok = true;
+                for (size_t k = 0; ok && k < bslot_ss.size(); ++k) {
+                    strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
+                    strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
+                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    if (cudaDeviceSynchronize() != cudaSuccess) { ve = "device sync failed"; ok = false; break; }
+                    if (!strata::core::conversation_checkpoint_verify(k == 0 ? c : c.stage_parts[k - 1], to, g, ve)) {
+                        ve = "stage " + std::to_string(k) + " checkpoint: " + ve;
+                        ok = false;
+                        break;
+                    }
+                    for (int64_t j = 0; ok && j < from.qsa_alloc; ++j, ++layers) {
+                        strata::core::ConversationKv img;
+                        uint64_t fp = 0;
+                        if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, ve) ||
+                            cudaDeviceSynchronize() != cudaSuccess ||
+                            !strata::core::conversation_kv_verify(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, fp, ve)) {
+                            ve = "stage " + std::to_string(k) + " layer " + std::to_string(j) + ": " +
+                                 (ve.empty() ? std::string("device sync failed") : ve);
+                            ok = false;
+                        }
+                    }
+                }
+                (void) cudaGetLastError();
+                const double vms = std::chrono::duration<double, std::milli>(Clock::now() - v0).count();
+                if (ok)
+                    std::fprintf(stderr, "strata batch: giveback verify: ok slot %d tokens %lld stages %zu layers %zu "
+                                         "(%.1f ms)\n", b, (long long) upto, bslot_ss.size(), layers, vms);
+                else
+                    std::fprintf(stderr, "strata batch: giveback verify: ERR slot %d tokens %lld: %s (%.1f ms); the host "
+                                         "path runs\n", b, (long long) upto, ve.c_str(), vms);
+                return ok;
+            };
+            const auto c0 = Clock::now();
+            // STRATA_SLOT_GIVEBACK_DIRECT: a checkpoint's give-back through the device copy too (`at`'s ids: upto)
+            const bool direct = slot_copy_direct && (at == nullptr || slot_giveback_direct);
+            giveback_path = direct ? "direct" : "host";
+            if (direct) {
+                if (!direct_slot_copy(false, b, at != nullptr ? at->ids : bs[(size_t) b].ids, e, false, at)) return false;
+                giveback_copy_ms = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+                if (at != nullptr && slot_giveback_verify && !giveback_verify()) {
+                    giveback_path = "host-after-verify-err";   // (copy_ms stays the direct copy's)
+                    if (!host_from_slot()) return false;
+                }
+            } else {
+                if (!host_from_slot()) return false;
+                giveback_copy_ms = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
             }
             if (batch_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -20124,9 +20212,14 @@ int main(int argc, char** argv) {
                     else
                         std::snprintf(what, sizeof what, "%s", slot_ck_chain ? "a checkpoint of its chain" :
                                       slot_ck != nullptr ? "its turn checkpoint" : "all it holds");
+                    // STRATA_SLOT_GIVEBACK_DIRECT set (any value): which path copied the sessions and in how long
+                    // (copy_from_slot's session copy alone; the drafters' copies and a verify's time are not in it)
+                    char how[80] = "";
+                    if (slot_giveback_log)
+                        std::snprintf(how, sizeof how, " path=%s copy_ms=%.1f", giveback_path, giveback_copy_ms);
                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
-                                 "%.1f ms\n", slot_source, (long long) slot_tokens, what,
-                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                                 "%.1f ms%s\n", slot_source, (long long) slot_tokens, what,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), how);
                 }
             }
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt

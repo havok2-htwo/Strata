@@ -491,6 +491,64 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     return true;
 }
 
+bool conversation_checkpoint_verify(const ConversationCheckpoint& c, const SessionState& ss,
+                                    const ModelGeometry& g, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    (void) c; (void) ss; (void) g;
+    return fail(error, "checkpoint verify: not on Metal");
+#else
+    // the GDN bytes the restore read: its VRAM slot when one still holds them (as conversation_checkpoint_restore
+    // looks it up), else the host vector (after a background copy into it is done)
+    const VramSlot* hit = nullptr;
+    if (c.dev_tag != 0) {
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        for (const VramSlot& x : vram_slots().s)
+            if (x.tag == c.dev_tag && x.dev == dev && x.n == c.gdn.size()) hit = &x;
+    }
+    if (hit == nullptr) conversation_checkpoint_join(c.gdn.data());
+    if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
+    ConversationStateSizes z;
+    if (!conversation_session_sizes(g, ss, z, error)) return false;
+    std::vector<uint8_t> got, want;
+    // `bytes` of the session's buffer `dev` against `expected` (on the device too when `expected_dev`)
+    auto same = [&](const void* dev, const void* expected, bool expected_dev, size_t bytes, const char* what) {
+        if (!bytes) return true;
+        if (!dev || !expected) return fail(error, "checkpoint verify: missing running-state buffer");
+        constexpr size_t PIECE = (size_t) 1 << 22;
+        for (size_t o = 0; o < bytes; o += PIECE) {
+            const size_t n = std::min(PIECE, bytes - o);
+            got.resize(n);
+            if (!copy(got.data(), static_cast<const uint8_t*>(dev) + o, n, error)) return false;
+            const uint8_t* w = static_cast<const uint8_t*>(expected) + o;
+            if (expected_dev) {
+                want.resize(n);
+                if (!copy(want.data(), w, n, error)) return false;
+                w = want.data();
+            }
+            if (std::memcmp(got.data(), w, n) != 0) {
+                error = std::string("checkpoint verify: ") + what + " differs";
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!same(ss.gdn_state, hit != nullptr ? hit->p : (const void*) c.gdn.data(), hit != nullptr, c.gdn.size(), "gdn") ||
+        !same(ss.ple_hist, c.ple.data(), false, c.ple.size(), "ple")) return false;
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+        const auto& st = owned(ss, j);
+        if (!same(st.idx_tail, c.tails.data() + j * z.tail, false, z.tail, "idx_tail") ||
+            !same(st.idx_dead, c.dead.data() + j * z.dead, false, z.dead, "idx_dead") ||
+            !same(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, false, z.block_pos, "idx_block_pos"))
+            return false;
+    }
+    const size_t tokens = c.ids.size();
+    if (ss.ple_prev[0] != (tokens >= 2 ? c.ids[tokens - 2] : -1) || ss.ple_prev[1] != (tokens >= 1 ? c.ids[tokens - 1] : -1))
+        return fail(error, "checkpoint verify: ple_prev differs");
+    return true;
+#endif
+}
+
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
                                  const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error) {
     bytes = 0;
