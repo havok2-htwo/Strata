@@ -16274,7 +16274,7 @@ int main(int argc, char** argv) {
             // L5 (Gemini-Neon #23485): the restore derives the pooled row and ple_prev from each part's ids,
             // so a part whose ids differ from the checkpoint's would restore another position.  Only checked
             // with the switch on, so the default path stays exactly today's.
-            if (at != nullptr && slot_giveback_direct)
+            if (at != nullptr && slot_copy_direct && slot_giveback_direct)
                 for (const auto& part : at->stage_parts)
                     if (part.ids.size() != at->ids.size()) { e = "a checkpoint stage part of another length"; return false; }
 #if defined(STRATA_GPU_METAL)
