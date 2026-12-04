@@ -16271,6 +16271,12 @@ int main(int argc, char** argv) {
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
+            // L5 (Gemini-Neon #23485): the restore derives the pooled row and ple_prev from each part's ids,
+            // so a part whose ids differ from the checkpoint's would restore another position.  Only checked
+            // with the switch on, so the default path stays exactly today's.
+            if (at != nullptr && slot_giveback_direct)
+                for (const auto& part : at->stage_parts)
+                    if (part.ids.size() != at->ids.size()) { e = "a checkpoint stage part of another length"; return false; }
 #if defined(STRATA_GPU_METAL)
             if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
             return at == nullptr || strata::core::conversation_checkpoint_restore(*at, ss, g, e);   // (the checkpoint's running state)
