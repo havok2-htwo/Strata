@@ -55,6 +55,7 @@
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_tier.hpp"
+#include "strata/core/ours_over_upstream.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
@@ -15729,7 +15730,16 @@ int main(int argc, char** argv) {
         };
         {
             const long long env_mib = park_segpool_env_mib();   // -1 unset
-            const size_t want_mib = env_mib >= 0 ? (size_t) env_mib : park_plan.segpool_mib;
+            // STRATA_CONV_MMAP=1 (ours): no segment pool unless STRATA_PARK_SEGPOOL_MIB asks for one (ours_over_upstream.hpp)
+            const bool conv_mmap = strata::core::conversation_mmap_enabled();
+            const size_t want_mib = strata::core::park_segpool_mib(env_mib, park_plan.segpool_mib, conv_mmap);
+            if (conv_mmap && env_mib < 0 && park_plan.segpool_mib > 0 && conversations.enabled())
+                std::fprintf(stderr, "strata serve: STRATA_CONV_MMAP: no park segment pool (the default %zu MiB arena of "
+                                     "STRATA_PARK_SEGPOOL_MIB stays off: each parked block is its own mapping instead)\n",
+                             park_plan.segpool_mib);
+            else if (conv_mmap && want_mib > 0 && conversations.enabled())
+                std::fprintf(stderr, "strata serve: STRATA_CONV_MMAP with STRATA_PARK_SEGPOOL_MIB=%zu: blocks the segment pool "
+                                     "serves stay in it; the rest are mapped one by one\n", want_mib);
             if (want_mib > 0 && conversations.enabled()) {
                 const size_t budget = (size_t) o.conversation_cache_mib * 1024 * 1024;
                 const size_t bytes = std::min(want_mib * 1024 * 1024, budget / 4);   // never more than a quarter of the cache
@@ -15758,7 +15768,11 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (conversations.enabled() && (segpool != nullptr || ckpt_pool.on())) conversations.set_pool(&pools_budget);
+        // (STRATA_CONV_MMAP without a segment pool: the checkpoint pool stays outside the cache's budget, as in the v0.2.12
+        // series - a full cache would free it at every park; the RAM gates still shrink it first.  ours_over_upstream.hpp)
+        if (conversations.enabled() && strata::core::park_pools_count_in_cache(segpool != nullptr, ckpt_pool.on(),
+                                                                             strata::core::conversation_mmap_enabled()))
+            conversations.set_pool(&pools_budget);
         if (std::getenv("STRATA_PARK_TRACE"))
             std::fprintf(stderr, "strata parktrace: park pools: segment pool %zu MiB, checkpoint pool %s (ready %zu, cap %zu, %zu MiB each), cache %zu MiB, stages %zu\n",
                          segpool != nullptr ? segpool->capacity() >> 20 : (size_t) 0, ckpt_pool.on() ? "on" : "off", ckpt_pool_ready_env(),
@@ -15856,7 +15870,12 @@ int main(int argc, char** argv) {
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
-        if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
+        // STRATA_CONV_TIER_DIR (ours, below) set: this tier stays closed - one SSD tier per cache (ours_over_upstream.hpp)
+        const bool spill_ours_instead = !strata::core::upstream_spill_allowed(std::getenv("STRATA_CONV_TIER_DIR"));
+        if (spill_ours_instead && conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0)
+            std::fprintf(stderr, "strata serve: conversation cache: no SSD tier of --conversation-spill-*: STRATA_CONV_TIER_DIR "
+                                 "is set, and its conversation tier runs instead (one disk tier per cache)\n");
+        if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0 && !spill_ours_instead) {
             std::filesystem::path root;
             if (!o.conversation_spill_dir.empty()) {
                 root = o.conversation_spill_dir;

@@ -1417,16 +1417,19 @@ int main() {
         c.imgs = {{1, 9}};
         c.gdn.resize(32, 5);
         c.used = 7; c.pinned = true; c.slot_turn = true; c.dev_tag = 11;
+        c.plan.chunk = 4096; c.plan.from = 0; c.plan.to = 65536; c.plan.lend = 3; c.plan.pipe = 1.5; c.plan.single = true;
         ConversationCheckpoint part = c;
         c.stage_parts = {part, part};
         conversation_checkpoint_clear_marks(c);
         check(c.ids.empty() && c.imgs.empty() && c.used == 0 && !c.pinned && !c.slot_turn && c.dev_tag == 0,
               "a recycled checkpoint has no tokens, pictures, VRAM tag or marks (slot_turn too)");
+        check(c.plan.chunk == 0 && c.plan.from == -1 && c.plan.to == -1 && c.plan.lend == 0 && c.plan.pipe == 0.0 &&
+              !c.plan.single && !c.plan.chunked, "its --prefill-pipe plan is cleared (a save outside a segment sets none)");
         check(c.gdn.size() == 32, "its running-state vectors are kept for the next save");
         bool parts_clear = c.stage_parts.size() == 2;
         for (const auto& p : c.stage_parts)
             parts_clear = parts_clear && p.ids.empty() && p.imgs.empty() && p.used == 0 && !p.pinned && !p.slot_turn &&
-                          p.dev_tag == 0 && p.gdn.size() == 32;
+                          p.dev_tag == 0 && p.plan.chunk == 0 && p.plan.to == -1 && p.gdn.size() == 32;
         check(parts_clear, "its stage parts are cleared alike, their vectors kept");
         // a main-session checkpoint saved into it is not taken for a slot's turn checkpoint (left out of a chain)
         std::vector<ConversationCheckpoint> chain{c};

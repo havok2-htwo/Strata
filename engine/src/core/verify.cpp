@@ -4,6 +4,7 @@
 #if (!defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)) || (defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(_WIN32))
 #define STRATA_VERIFY_HGL 1
 #endif
+#include "strata/core/ours_over_upstream.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -402,7 +403,19 @@ void tell_batch_attn(BatchAttnPath path) {
 // kv_mode==0 resident KV), group contiguous rows of the same slot so scores read idx_pooled once per slot, run top-k
 // once across all rows, resolve distinct streamed slots in parallel in a single epoch per slot (falling back to the
 // per-slot/per-row loop if any slot's ntok*max_pages_per_q exceeds its n_slots), and run batched multi-slot attention.
-bool batch_qsa_stream_opt_on() { static const bool v = env_on("STRATA_BATCH_QSA_STREAM_OPT"); return v; }
+// STRATA_QSA_SLOTS_STREAM=1 (ours) picks the same windows' QSA path: both set, ours runs and this one stays off
+// (strata/core/ours_over_upstream.hpp; said once).
+bool batch_qsa_stream_opt_on() {
+    static const bool v = [] {
+        const bool asked = env_on("STRATA_BATCH_QSA_STREAM_OPT");
+        const bool on = strata::core::batch_qsa_stream_opt_allowed(asked, qsa_slots_stream_on());
+        if (asked && !on)
+            std::fprintf(stderr, "strata verify: STRATA_BATCH_QSA_STREAM_OPT=1 is ignored: STRATA_QSA_SLOTS_STREAM=1 is set "
+                                 "and its slots launches run instead (set one of them)\n");
+        return on;
+    }();
+    return v;
+}
 // STRATA_BATCH_SIDE_MIXER=1 (opt-in, default OFF): enable STRATA_SIDE_MIXER=1/2 branches in batch windows
 // (GDN gates + wg on side_/side2_; QSA indexer + scores + top-k on side_, q_chain on side2_).
 bool batch_side_mixer_on() { static const bool v = env_on("STRATA_BATCH_SIDE_MIXER"); return v; }

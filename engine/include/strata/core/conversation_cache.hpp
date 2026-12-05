@@ -324,8 +324,10 @@ inline bool conversation_checkpoint_same(const ConversationCheckpoint& a, const 
 /// A dropped checkpoint made ready for reuse (STRATA_CKPT_POOL): its tokens, pictures, VRAM copy tag and every run-time
 /// mark cleared (stage parts too), its running-state vectors kept for the next save to write into.  slot_turn is
 /// cleared too: a recycled slot-turn checkpoint taken for a main-session save was otherwise left out of slot chains.
+/// So is the --prefill-pipe plan (v0.2.28): a periodic save outside a planned segment sets none, and a recycled one kept
+/// the old segment's chunk and loan, which a later read resuming at it would take as its own.
 inline void conversation_checkpoint_clear_marks(ConversationCheckpoint& c) {
-    c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0; c.slot_turn = false;
+    c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0; c.slot_turn = false; c.plan = {};
     for (ConversationCheckpoint& part : c.stage_parts) conversation_checkpoint_clear_marks(part);
 }
 inline bool conversation_kv_same(const ConversationKv& a, const ConversationKv& b) {
