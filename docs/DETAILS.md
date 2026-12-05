@@ -852,11 +852,11 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
   configurations for these apps for you.
 - **Codex CLI:** [below](#the-responses-api-and-codex-cli).
 
-### Server load for clients (`GET /v1/load`)
+### Server load for clients (`GET /v1/server_load`)
 
-`GET /v1/load` (also `GET /load`; same API key rule as `/v1/status`) says how busy the server is, so a client can
-hold back work that is not urgent. `POST /v1/load` and `POST /load` still load the model (see Sharing the GPU); only
-`GET` reports.
+`GET /v1/server_load` (also `GET /load`, vLLM's path; same API key rule as `/v1/status`) says how busy the server is,
+so a client can hold back work that is not urgent. It was `GET /v1/load` before the v0.2.28 merge; that path belongs to
+the model load (`POST /v1/load`, `POST /load`, see Sharing the GPU) and no longer reports.
 
 ```json
 {"load_pct": 75, "level": "busy", "would_wait": false, "image_alone": false, "loaded": true,

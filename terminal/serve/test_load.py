@@ -1,4 +1,4 @@
-"""serve/test_load.py - GET /v1/load: the load figure clients use to hold back work that is not urgent.
+"""serve/test_load.py - GET /v1/server_load (was GET /v1/load before the v0.2.28 merge): the load figure clients use to hold back work that is not urgent.
 
     python -m unittest serve.test_load -v
 """
@@ -303,7 +303,7 @@ class PeakTest(unittest.TestCase):
 
 
 class RouteTest(unittest.TestCase):
-    """GET /v1/load and /load beside POST /load and /v1/load (which load the model)."""
+    """GET /v1/server_load and /load beside POST /load and /v1/load (which load the model); GET /v1/load is not ours."""
 
     def setUp(self):
         from serve.frontend import ChatTemplate
@@ -333,8 +333,8 @@ class RouteTest(unittest.TestCase):
             return r.status, json.loads(r.read() or b"null")
 
     def test_get_load_needs_the_key_and_post_still_loads_the_model(self):
-        self.assertEqual(self.call("GET", "/v1/load")[0], 401)
-        code, v = self.call("GET", "/v1/load", "secret")
+        self.assertEqual(self.call("GET", "/v1/server_load")[0], 401)
+        code, v = self.call("GET", "/v1/server_load", "secret")
         self.assertEqual(code, 200)
         self.assertIn("load_pct", v)
         code, v = self.call("GET", "/load/", "secret")      # vLLM's path: its server_load figure is there too
@@ -342,6 +342,8 @@ class RouteTest(unittest.TestCase):
         code, v = self.call("POST", "/v1/load", "secret", {})
         self.assertEqual((code, v["status"]), (200, "loaded"))
         self.assertNotIn("load_pct", v)
+        code, v = self.call("GET", "/v1/load", "secret")    # upstream's route (POST: model load): the figure is not there
+        self.assertNotEqual(code, 200)
 
 
 if __name__ == "__main__":

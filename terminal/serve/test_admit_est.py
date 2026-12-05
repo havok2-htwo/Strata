@@ -118,6 +118,35 @@ class Estimate(unittest.TestCase):
         self.assertEqual(est.estimate(recent)[0], 10 * BLOCK)
         self.assertEqual(est.stats()["dropped"], 10)
 
+    def test_restore_points_inside_a_block_are_compared_token_by_token(self):
+        """mark(): a checkpoint at any token (the turn boundary 25 tokens into a partial block) counts for a prompt
+        that starts with every token up to it - not one that parts from it in that block; the deepest one wins."""
+        est = AdmitEstimate()
+        p = toks(10580, 20)
+        est.note(p)
+        est.mark(p, [3000, 10555, 0, 10580, 99999])       # (0 and from the prompt's end on: no checkpoint)
+        same = p[:10555] + toks(4436, 21)
+        r, _, ch = est.estimate(same)
+        self.assertEqual(r, 41 * BLOCK)
+        self.assertEqual(est.restorable(same, ch, r), 10555)
+        part = p[:10554] + toks(4437, 22)
+        r, _, ch = est.estimate(part)
+        self.assertEqual(est.restorable(part, ch, r), 3000)
+        early = p[:2999] + toks(5000, 23)
+        r, _, ch = est.estimate(early)
+        self.assertEqual(est.restorable(early, ch, r), 0)
+        self.assertEqual(est.restorable(p[:10555], chain(p[:10555]), 41 * BLOCK), 3000)   # (one token is read)
+        self.assertEqual(est.stats()["points"], 2)
+        est.clear()
+        self.assertEqual(est.restorable(same, ch, r), 0)
+
+    def test_restore_points_are_bounded(self):
+        est = AdmitEstimate(max_blocks=64)                     # max_ends: 64 prefixes with points
+        for i in range(100):
+            p = toks(600, 100 + i)
+            est.mark(p, [300])
+        self.assertEqual(len(est.points), 64)
+
     def test_memory_and_time_stay_small(self):
         """A few MB for the default 65536 blocks, and a 100K-token prompt estimated in milliseconds."""
         est = AdmitEstimate()
@@ -321,7 +350,7 @@ class EndToEnd(unittest.TestCase):
                 with server.urllib.request.urlopen(req, timeout=60) as r:
                     r2 = json.loads(r.read().decode())["choices"][0]["message"]["content"]
                 self.assertEqual(r2, "ok, done.")
-                load = t.get("/v1/load")
+                load = t.get("/v1/server_load")
             finally:
                 t.tearDown()
         lines = [x for x in out.getvalue().splitlines() if "[strata] admit: total" in x]
