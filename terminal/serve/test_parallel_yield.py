@@ -107,7 +107,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         new_claims, new_releasing = {0}, set()
         new_live_slots = [new_live, None]
 
-        def drain_then_restart(until, timeout=None, born=None, lines_q=None):
+        def drain_then_restart(until, timeout=None, born=None, lines_q=None, yielded=None):   # (yielded: BDROP, ours)
             e.gen = born + 1                                   # restart(): gen advances, then new slot tables
             e.slot_q = [queue.Queue(), queue.Queue()]
             e.slot_busy = new_busy
