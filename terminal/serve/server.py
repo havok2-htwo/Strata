@@ -456,7 +456,7 @@ def positive_float(value) -> float:
 
 
 def load_peak_key(cfg: dict) -> str:
-    """GET /v1/load: what a load peak was measured with - the engine, its arguments and environment, the slots and the
+    """GET /v1/server_load: what a load peak was measured with - the engine, its arguments and environment, the slots and the
     cards.  A peak measured with another engine or config (production.json pointed elsewhere) is not this one's 100 %."""
     keep = {k: cfg.get(k) for k in ("exe", "args", "env", "parallel", "gpu", "layer_split")}
     return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
@@ -582,7 +582,7 @@ def _msg_ckpt_tail(v) -> int:
 
 _grid_env = str(os.environ.get("STRATA_YIELD_EST_GRID", "")).strip()
 YIELD_EST_GRID = max(0, int(_grid_env)) if _grid_env.lstrip("-").isdigit() else None   # None: the engine's grid
-# the aborted reads kept (oldest dropped first, with a log line; /v1/load admit_by_new.yield_by_est counts them)
+# the aborted reads kept (oldest dropped first, with a log line; /v1/server_load admit_by_new.yield_by_est counts them)
 YIELD_EST_ABORTED_MAX = max(1, int(os.environ.get("STRATA_YIELD_EST_ABORTED_MAX", "512") or 512))
 # STRATA_READ_RR_Q=<tokens> (opt-in; unset or 0: off; needs STRATA_YIELD_SHORT and the engine's read_yield=1): two
 # long reads take turns instead of the second waiting for the whole first one.  The running read gives way (the same
@@ -1109,9 +1109,9 @@ class WaitEntry(list):
     """A request waiting for the control lines (StrataEngine.wait_lens): the list `[plen, arrival, new, prompt,
     request]` as before (plen: its length, or with STRATA_ADMIT_BY_NEW the estimate of its new tokens; new: ordered by
     STRATA_ADMIT_SHORT_FIRST; prompt and request: for STRATA_COALESCE_PREFILL), with the named fields beside it that
-    only our switches use, so they can not shadow one another: `total` (its length, /v1/load), `ids` (its tokens,
+    only our switches use, so they can not shadow one another: `total` (its length, /v1/server_load), `ids` (its tokens,
     STRATA_YIELD_SHORT), `held` (the cached new-token count, see StrataEngine._entry_new) and `unadmitted` (back from
-    waiting for a slot: /v1/load counts it in `admitting` already), `rr` (a read paused by STRATA_READ_RR_Q: it takes
+    waiting for a slot: /v1/server_load counts it in `admitting` already), `rr` (a read paused by STRATA_READ_RR_Q: it takes
     turns), `after` (its after_epoch), `chain` (STRATA_YIELD_BY_EST: its prompt's admit_est block hashes), `credit`
     and `est_gen` (STRATA_YIELD_BY_EST: the estimate's cached head at its arrival, checkpoint-rounded, and the engine
     process it was made for).  Compared by identity (`entry in wait_lens` never compares the prompts)."""
@@ -1169,7 +1169,7 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
-    standing = 0                         # new requests standing back while an image request has the engine (/v1/load)
+    standing = 0                         # new requests standing back while an image request has the engine (/v1/server_load)
     image_line = ()                      # (the started engine's own list, made with slot_cv; one never started has none)
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
@@ -2434,7 +2434,7 @@ class StrataEngine:
         it stands back like a new one, and STRATA_ADMIT_SHORT_FIRST does not order it.  A STRATA_COALESCE_PREFILL
         follower given a slot (its prompt read into it) is in already: it never stands back (the image request waits
         for that slot).  `total`: the prompt's length when `plen` is the estimate of its new tokens (STRATA_ADMIT_BY_NEW;
-        /v1/load shows both).  `since`: its first arrival (a request not admitted yet that asks again after waiting for
+        /v1/server_load shows both).  `since`: its first arrival (a request not admitted yet that asks again after waiting for
         a slot keeps its place and its STRATA_ADMIT_MAX_WAIT_S).  `ids`: its tokens (STRATA_YIELD_SHORT: a paused read
         gives way to a request with few new tokens).  `rr`: a read paused by STRATA_READ_RR_Q (it takes turns).
         `chain`: its prompt's admit_est block hashes, when the estimate made them (STRATA_YIELD_BY_EST); `credit`,
@@ -2458,7 +2458,7 @@ class StrataEngine:
             if go and counted and new and ADMIT_SHORT_FIRST > 0:
                 go = self._admit_next() is entry
             return go
-        counted = stood = False                         # stood: standing back for an image request (/v1/load counts it)
+        counted = stood = False                         # stood: standing back for an image request (/v1/server_load counts it)
         with self.slot_cv:
             if not quiet and not stands_back():
                 self.waiting += 1
@@ -2627,7 +2627,7 @@ class StrataEngine:
                                            e[1]))
 
     def load_counts(self) -> dict:
-        """GET /v1/load: the admission state in one read - slots taken (a reserved, coalesced or ending one included),
+        """GET /v1/server_load: the admission state in one read - slots taken (a reserved, coalesced or ending one included),
         new requests waiting for the control lines, requests waiting for a slot, standing back for an image request,
         the image requests in line (the first one has, or waits for, the engine alone), and the waiting entries that are
         already in (`resuming`: a read that gave way, a request back from a slot to the solo path (SOLO_AGAIN), one
@@ -3052,7 +3052,7 @@ class StrataEngine:
         read that far now - dropped when this prompt covers its last whole block, else advanced (a new EstRead whose
         head is where the two prompts part, less STRATA_YIELD_EST_GRID: a restore point there is a checkpoint).  Not
         completed: `r` stays as an aborted one (its prompt's blocks stay in the estimate); the oldest one is dropped
-        beyond STRATA_YIELD_EST_ABORTED_MAX (logged, counted in /v1/load)."""
+        beyond STRATA_YIELD_EST_ABORTED_MAX (logged, counted in /v1/server_load)."""
         self.__dict__.get("est_reads", {}).pop(r.seq, None)
         ab = self.__dict__.get("est_aborted")
         if ab is None:
@@ -5928,7 +5928,7 @@ class Service:
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
-        self.load_peak = 0.0                             # GET /v1/load: the highest SUSTAINED tok/s (the 100 % mark)
+        self.load_peak = 0.0                             # GET /v1/server_load: the highest SUSTAINED tok/s (the 100 % mark)
         self.load_peak_path = None                       # ... kept here between runs (set from the run config)
         self._load_peak_saved = (0.0, 0.0)               # (value, time) of the last write
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
@@ -7005,7 +7005,7 @@ class Service:
         self._load_peak_saved = (self.load_peak, now)
 
     def load_view(self) -> dict:
-        """GET /v1/load: how busy the server is, for clients that can hold back work that is not urgent.
+        """GET /v1/server_load: how busy the server is, for clients that can hold back work that is not urgent.
         `load_pct` is the larger of two shares: the counted tok/s against the highest rate held for LOAD_SUSTAIN_S with
         half the slots or more decoding (or STRATA_LOAD_REF_TOK_S; none known yet: not used), and the slots taken
         against all slots - all of them while an image request has, or waits for, the engine alone (nothing new is
@@ -7760,7 +7760,7 @@ class Service:
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
             s = self.status if st is None else st
-            self.tokens_out += max(0, n - (s.get("generated") or 0))   # GET /v1/load: every request's tokens, counted
+            self.tokens_out += max(0, n - (s.get("generated") or 0))   # GET /v1/server_load: every request's tokens, counted
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
@@ -9711,7 +9711,9 @@ def make_handler(svc: Service):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif path in ("/v1/load", "/load"):
+            elif path in ("/v1/server_load", "/load"):
+                # the load figure (ours; was GET /v1/load, moved off upstream's POST /v1/load model-load route in the
+                # v0.2.28 merge; GET /load stays: vLLM's path, its "server_load" field is in the view)
                 if self._authorized():
                     self._json(200, svc.load_view())
             elif path == "/status":
@@ -11943,7 +11945,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
-        # GET /v1/load's 100 % mark from last time (STRATA_LOAD_PEAK_FILE: kept elsewhere, e.g. out of a git checkout).
+        # GET /v1/server_load's 100 % mark from last time (STRATA_LOAD_PEAK_FILE: kept elsewhere, e.g. out of a git checkout).
         # Kept only where asked for: STRATA_LOAD_PEAK_FILE, or a <config>.load-peak.json that exists (an empty one
         # will do); otherwise the mark lives in memory and nothing is written next to the config
         peak_file = os.environ.get("STRATA_LOAD_PEAK_FILE") or str(Path(a.config).with_suffix("")) + ".load-peak.json"

@@ -350,7 +350,7 @@ class EndToEnd(unittest.TestCase):
                 with server.urllib.request.urlopen(req, timeout=60) as r:
                     r2 = json.loads(r.read().decode())["choices"][0]["message"]["content"]
                 self.assertEqual(r2, "ok, done.")
-                load = t.get("/v1/load")
+                load = t.get("/v1/server_load")
             finally:
                 t.tearDown()
         lines = [x for x in out.getvalue().splitlines() if "[strata] admit: total" in x]
