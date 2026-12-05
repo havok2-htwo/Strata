@@ -140,7 +140,10 @@ inline SlotPick scan_slot(const Slot& sl, bool idle_source, bool chain_on, size_
 /// from this one, and parks it when it is overwritten).  hand_checks (STRATA_GIVEBACK_CHECKS): the slot gave back
 /// everything it holds, so its own checkpoints come along too - not from a yielded read the slot keeps (`partial`
 /// still set: it goes on with them later).  hand_move: moved, because the request is admitted to that same slot,
-/// whose admission drops them; otherwise copied, so the untouched slot can still serve a sibling from them.
+/// whose admission drops them; otherwise copied, so the untouched slot can still serve a sibling from them -
+/// unless move_always (STRATA_GIVEBACK_MOVE, perf3 L6): moved then too.  A weekday log (2026-12-03/04): 96.8 % of those
+/// copies (~119 MB of host vectors, ~60-110 ms on the serve thread) were never read before the slot was overwritten; the
+/// slot keeps its end (sl.ids) as a source, only its own shorter checkpoints go to the main session.
 struct GiveBack {
     bool discard_park = false;
     bool move_chain = false;
@@ -148,11 +151,11 @@ struct GiveBack {
     bool hand_move = false;
 };
 inline GiveBack giveback_plan(bool slot_park_on, Source from, bool giveback_on, bool partial_after,
-                              bool admitted_here) {
+                              bool admitted_here, bool move_always = false) {
     GiveBack g;
     g.discard_park = g.move_chain = slot_park_on && from != Source::chain;
     g.hand_checks = giveback_on && from == Source::end && !partial_after;
-    g.hand_move = g.hand_checks && admitted_here;
+    g.hand_move = g.hand_checks && (admitted_here || move_always);
     return g;
 }
 

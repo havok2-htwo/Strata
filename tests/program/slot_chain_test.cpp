@@ -395,6 +395,26 @@ int main() {
         check(g.hand_checks && !g.hand_move, "plan: alone or into another slot: copied (the slot can still serve them)");
         g = sc::giveback_plan(false, S::end, true, false, false);
         check(g.hand_checks && !g.discard_park, "plan: without STRATA_SLOT_PARK: handed over, no image to drop");
+        // STRATA_GIVEBACK_MOVE (move_always): moved alone or into another slot too; never more than hand_checks allows
+        for (int park = 0; park < 2; ++park)
+            for (int on = 0; on < 2; ++on)
+                for (int part = 0; part < 2; ++part)
+                    for (int here = 0; here < 2; ++here)
+                        for (S from : {S::end, S::own, S::chain}) {
+                            const sc::GiveBack m = sc::giveback_plan(park, from, on, part, here, true);
+                            const sc::GiveBack o = sc::giveback_plan(park, from, on, part, here, false);
+                            check(m.hand_move == m.hand_checks, "move_always: moved exactly when handed over");
+                            check(m.hand_checks == o.hand_checks && m.discard_park == o.discard_park &&
+                                      m.move_chain == o.move_chain,
+                                  "move_always changes nothing but hand_move");
+                            if (o.hand_move) check(m.hand_move, "move_always: what moved before still moves");
+                        }
+        g = sc::giveback_plan(true, S::end, true, false, false, true);
+        check(g.hand_checks && g.hand_move, "plan: STRATA_GIVEBACK_MOVE: alone or into another slot: moved");
+        g = sc::giveback_plan(true, S::end, true, true, false, true);
+        check(!g.hand_checks && !g.hand_move, "plan: STRATA_GIVEBACK_MOVE: a yielded read the slot keeps keeps them");
+        g = sc::giveback_plan(true, S::chain, true, false, false, true);
+        check(!g.hand_move, "plan: STRATA_GIVEBACK_MOVE: a chain hit never moves (the slot keeps its conversation)");
     }
     if (failures != 0) return EXIT_FAILURE;
     std::printf("slot_chain_test: ok\n");

@@ -729,6 +729,17 @@ bool giveback_checks_env() {
     }();
     return on;
 }
+// STRATA_GIVEBACK_MOVE=1 (read once; off by default; perf3 L6, Fable-5.2 #23586): with STRATA_GIVEBACK_CHECKS, a slot
+// that gave back all it holds MOVES its own checkpoints into the main session also when the request runs alone or in
+// another slot (giveback_plan's move_always) - no ~119 MB copy per checkpoint on the serve thread.  The bytes the main
+// session gets are the same; the slot only loses its shorter checkpoints as a later source (its end stays).
+bool giveback_move_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GIVEBACK_MOVE");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
 // STRATA_MSG_CKPT_TAIL=N (read once; off by default): a prompt read also checkpoints in front of its last message (the
 // <|im_start|> before the turn boundary) when that message is at most N tokens and the prefix at least 8192, on every
 // layout (a layer split too) and as an ordinary checkpoint, not the evict-first tail kind of
@@ -16125,6 +16136,15 @@ int main(int argc, char** argv) {
             return true;
         }();
         (void) slot_giveback_said;
+        // STRATA_GIVEBACK_MOVE (perf3 L6): once at startup, whether it takes effect (it needs STRATA_GIVEBACK_CHECKS)
+        static const bool giveback_move_said = [] {
+            if (!giveback_move_env()) return false;
+            std::fprintf(stderr, "strata batch: STRATA_GIVEBACK_MOVE=1 (%s)\n",
+                         giveback_checks_env() ? "a give-back of all it holds moves its own checkpoints"
+                                               : "ignored: STRATA_GIVEBACK_CHECKS is off");
+            return true;
+        }();
+        (void) giveback_move_said;
         // the last copy_from_slot's path and its session copy's time (the give-back line's): "direct" / "host" for a
         // give-back of all the slot holds (no checkpoint: not what L5 changes), "direct-ckpt" / "host-ckpt" from a
         // checkpoint (`at`), "host-ckpt-after-verify-err"; verify_ms < 0: no verify ran
@@ -20143,7 +20163,7 @@ int main(int argc, char** argv) {
                         slot_park_on, slot_ck_chain ? sch::Source::chain : slot_ck != nullptr ? sch::Source::own
                                                                                             : sch::Source::end,
                         giveback_checks_env(), bs[(size_t) slot_source].partial || (read_yield_on && was_partial),
-                        admit_slot == slot_source);
+                        admit_slot == slot_source, giveback_move_env());
                     // (STRATA_READ_YIELD: the checkpoints of the read the pin goes on with move - no second copy stays in
                     // the slot)
                     const bool move_cks =
