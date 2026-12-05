@@ -699,6 +699,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(expert_path_line_test PRIVATE include)
   add_test(NAME expert_path_line_test COMMAND expert_path_line_test)
 
+  # merge-228: where ours and upstream's equivalent touch the same memory/cache/copy, ours runs with its switch (header-only)
+  add_executable(ours_over_upstream_test tests/core/ours_over_upstream_test.cpp)
+  target_include_directories(ours_over_upstream_test PRIVATE include)
+  add_test(NAME ours_over_upstream_test COMMAND ours_over_upstream_test)
+
   # the opt-in fused-kernel switches a build without MMQ turns on by default, per backend (header-only, no GPU)
   add_executable(own_only_switches_test tests/prefill/own_only_switches_test.cpp)
   target_include_directories(own_only_switches_test PRIVATE include)
