@@ -88,6 +88,15 @@ class Delta(unittest.TestCase):
         self.assertEqual(with_usage[0]["strata_snapshot"]["messages"], len(conv(1)))
         self.assertFalse(any("strata_snapshot" in c for c in chunks if "usage" not in c))
 
+    def test_include_usage_puts_it_on_the_last_chunk(self):
+        """v0.2.28's stream_options.include_usage: the usage rides in its own last chunk (choices []); the snapshot
+        goes with it, so it stays on the last chunk."""
+        status, chunks = self.post({"messages": conv(1), "stream_options": {"include_usage": True}}, stream=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(chunks[-1]["choices"], [])
+        self.assertEqual(chunks[-1]["strata_snapshot"]["messages"], len(conv(1)))
+        self.assertFalse(any("strata_snapshot" in c for c in chunks[:-1]))
+
     def test_delta_joins_to_the_same_conversation(self):
         full = conv(3)
         full[1]["content"].append({"type": "text", "text": BIG})
