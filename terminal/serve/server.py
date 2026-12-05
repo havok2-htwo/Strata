@@ -705,6 +705,114 @@ class MockEngine:
             yield t
 
 
+class DeltaBaseUnknown(RuntimeError):
+    """A "strata_delta" request named a snapshot this server does not hold (a restart, an eviction, keep too large):
+    answered with 409 before anything runs, and the client sends the whole conversation once."""
+
+
+class DeltaStore:
+    """STRATA_DELTA=1: "strata_delta" requests on /v1/chat/completions.  Every chat request's full message list is
+    kept as a snapshot and its id is named in the reply ("strata_snapshot": {"id", "messages"}, on the last chunk and in
+    a reply that is not streamed).  A later request may send {"strata_delta": {"base": id, "keep": k}} with only the
+    messages from index k on: the server uses snapshot[0:k] + messages.  So a client on a slow line does not send a
+    long conversation (and its pictures, as data: URLs) again for every call.  The client checks that its first k
+    messages are the ones it sent with that snapshot; the server only joins them.
+    Messages are kept as one JSON text each, and a request's are decoded afresh, so nothing a request changes in its
+    own lists reaches a snapshot; a text is held once however many snapshots (of however many conversations) hold it.
+    Bounded: STRATA_DELTA_KEEP snapshots (256) and STRATA_DELTA_MIB of held text (1024, in memory bytes, each text counted once
+    while any snapshot holds it), least recently used first."""
+
+    def __init__(self, keep: int = 256, max_bytes: int = 1 << 30):
+        self.keep, self.max_bytes = max(1, keep), max(1, max_bytes)
+        self.snaps = collections.OrderedDict()   # id -> texts
+        self.refs = {}                           # text -> [the one text object, snapshots holding it]: each held once
+        self.bytes = 0
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _text(m) -> str:
+        return json.dumps(m, ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _size(t: str) -> int:
+        return sys.getsizeof(t)                   # what the text takes in memory (1, 2 or 4 bytes a character)
+
+    def join(self, req: dict):
+        """Replace a delta request's messages by the whole list (in place, in req); the snapshot's texts of the
+        joined head (for put(); None for a full request).  ValueError for a wrong shape, DeltaBaseUnknown for a
+        snapshot that is not held."""
+        d = req.pop("strata_delta", None)
+        if d is None:
+            return None
+        if not isinstance(d, dict) or not isinstance(d.get("base"), str) or isinstance(d.get("keep"), bool) \
+                or not isinstance(d.get("keep"), int) or d["keep"] < 0:
+            raise ValueError('strata_delta: {"base": "<snapshot id>", "keep": <whole number of messages, 0 or more>}')
+        new = req.get("messages")
+        if not isinstance(new, list):
+            raise ValueError("strata_delta: messages must be the list of the messages from index keep on")
+        with self.lock:
+            snap = self.snaps.get(d["base"])
+            if snap is None or d["keep"] > len(snap):
+                held = "not held" if snap is None else f"holds {len(snap)} messages, keep is {d['keep']}"
+                raise DeltaBaseUnknown(f"strata_delta: snapshot {d['base'][:16]} {held}; send the whole conversation")
+            self.snaps.move_to_end(d["base"])
+            head = snap[:d["keep"]]
+        req["messages"] = [json.loads(t) for t in head] + new
+        print(f"[strata] delta: snapshot {d['base'][:8]} keep {d['keep']} + {len(new)} new message(s)", flush=True)
+        return head
+
+    def put(self, req: dict, head=None):
+        """Keep this request's full message list (head: what join() returned for it); the "strata_snapshot" value
+        for its reply, or None when its texts alone are over the whole bound (then it is not kept)."""
+        msgs = req.get("messages") or []
+        head = head or []
+        texts = list(head)
+        for i in range(len(head), len(msgs)):
+            texts.append(self._text(msgs[i]))
+        sid = uuid.uuid4().hex
+        with self.lock:
+            fresh = sum(self._size(t) for t in texts if t not in self.refs)
+            if fresh > self.max_bytes or sum(map(self._size, texts)) > self.max_bytes:
+                return None                           # alone over the bound: not kept, so the bound holds
+            for i, t in enumerate(texts):
+                r = self.refs.get(t)
+                if r is None:
+                    self.refs[t] = [t, 1]
+                    self.bytes += self._size(t)
+                else:
+                    texts[i] = r[0]                   # the same text in any snapshot: one object, counted once
+                    r[1] += 1
+            self.snaps[sid] = texts
+            while len(self.snaps) > 1 and (len(self.snaps) > self.keep or self.bytes > self.max_bytes):
+                _, old = self.snaps.popitem(last=False)
+                for t in old:
+                    r = self.refs[t]
+                    r[1] -= 1
+                    if r[1] == 0:
+                        del self.refs[t]
+                        self.bytes -= self._size(t)
+        return {"id": sid, "messages": len(texts)}
+
+
+def _delta_store():
+    if os.environ.get("STRATA_DELTA", "0") != "1":
+        return None
+    try:
+        keep = int(os.environ.get("STRATA_DELTA_KEEP") or 256)
+        mib = float(os.environ.get("STRATA_DELTA_MIB") or 1024)
+        if keep < 1 or not math.isfinite(mib) or mib <= 0:
+            raise ValueError
+        max_bytes = int(mib * (1 << 20))
+    except (ValueError, OverflowError):
+        print("[strata] STRATA_DELTA_KEEP / STRATA_DELTA_MIB must be positive numbers: 256 snapshots, 1024 MiB",
+              flush=True)
+        keep, max_bytes = 256, 1024 << 20
+    return DeltaStore(keep, max_bytes)
+
+
+delta_store = _delta_store()
+
+
 class ImageWaitTimeout(GpuBusy):
     """--batch: an image request waited longer than STRATA_IMAGE_WAIT_S for the engine alone (the slots before it were
     still decoding): a 503 the client can retry, and the text requests held behind it go on."""
@@ -8794,6 +8902,19 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         raise lost
 
 
+def with_snapshot(chunks, snapshot: dict):
+    """STRATA_DELTA: the snapshot id on the chunk that carries "usage" (the last one)."""
+    try:
+        for c in chunks:
+            if isinstance(c, dict) and "usage" in c:
+                c["strata_snapshot"] = snapshot
+            yield c
+    finally:
+        close = getattr(chunks, "close", None)
+        if close is not None:
+            close()
+
+
 def structured_chunks(chunks, validator):
     """Buffer structured streams so a client never receives unvalidated content.  A turn that calls a tool is not the
     final answer: from its first call on, what was held goes out as it is and the rest streams unchecked, as
@@ -9841,6 +9962,10 @@ def make_handler(svc: Service):
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+            except DeltaBaseUnknown as e:                  # STRATA_DELTA: the client sends the whole conversation once
+                print(f"[strata] 409 {e}", flush=True)
+                self._json(409, {"error": {"type": "strata_delta_base_unknown", "code": "strata_delta_base_unknown",
+                                           "message": str(e)}})
             except QueueWaitExpired as e:
                 error = {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": str(e)}
                 self._note(error=error)
@@ -10193,6 +10318,11 @@ def make_handler(svc: Service):
                              "timings": timings})
 
         def _openai(self, req):
+            delta_head = None
+            if delta_store is not None:
+                delta_head = delta_store.join(req)    # STRATA_DELTA: a "strata_delta" request gets its whole list (409 if not held)
+            elif "strata_delta" in req:
+                raise DeltaBaseUnknown("strata_delta: this server keeps no snapshots (STRATA_DELTA is off)")
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
@@ -10248,14 +10378,20 @@ def make_handler(svc: Service):
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+            snapshot = delta_store.put(req, delta_head) if delta_store is not None else None   # a request that got this far
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
+            if snapshot is not None:
+                chunks = with_snapshot(chunks, snapshot)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
-                return self._json(200, openai_collect(chunks))
+                out = openai_collect(chunks)
+                if snapshot is not None:
+                    out["strata_snapshot"] = snapshot
+                return self._json(200, out)
             self._sse()
             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
@@ -10269,9 +10405,11 @@ def make_handler(svc: Service):
                     if c is None:
                         self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
                     elif split_usage and c.get("usage") is not None:
-                        head = {k: v for k, v in c.items() if k != "usage"}
+                        head = {k: v for k, v in c.items() if k not in ("usage", "strata_snapshot")}
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
+                        if "strata_snapshot" in c:          # STRATA_DELTA: the snapshot rides on the last chunk
+                            tail["strata_snapshot"] = c["strata_snapshot"]
                         for part in (head, tail):
                             self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
                     else:
