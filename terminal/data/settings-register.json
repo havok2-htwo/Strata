@@ -41601,8 +41601,8 @@
    ],
    "reads": [
     {
-     "file": "src/prefill/moe_mmq.cu",
-     "line": 544,
+     "file": "engine/src/prefill/moe_mmq.cu",
+     "line": 548,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41626,11 +41626,11 @@
    "since": "v0.1.45",
    "last_commit": "9d53a1a8db",
    "last_date": "2026-11-13",
-   "status": "retired",
+   "status": "opt-in",
    "owner": "prefill",
-   "note": "Retired in 0.2.16 (own-stack step 10): read only in llama.cpp's MMQ build path, which left the tree; the setting is no longer read. [reviewed] Documented opt-in needing STRATA_MMQ_TAB build; E23 rejected it as default but it is a user feature. [docs/DETAILS.md:1081]",
+   "note": "merge-228-mmq: read again in an engine built with -DSTRATA_MMQ=ON -DSTRATA_MMQ_TAB=ON (the restored llama.cpp MMQ path; the production series sets it to 1); an engine without MMQ does not read it. Upstream: retired in 0.2.16 (own-stack step 10): read only in llama.cpp's MMQ build path, which left the tree; the setting is no longer read. [reviewed] Documented opt-in needing STRATA_MMQ_TAB build; E23 rejected it as default but it is a user feature. [docs/DETAILS.md:1081]",
    "retire_after": "",
-   "retired_in": "0.2.16"
+   "retired_in": ""
   },
   {
    "name": "STRATA_MMQ_DIRECT_LOG",

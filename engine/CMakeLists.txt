@@ -106,8 +106,21 @@ if(STRATA_HIP_GFX906)
   set(STRATA_ENABLE_CUDA ON CACHE BOOL "" FORCE)
 endif()
 option(STRATA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, gfx1201; gfx1012/gfx1030 unvalidated)" OFF)
-# llama.cpp's MMQ prompt kernels are no longer in the tree (0.2.16): every CUDA and HIP build compiles Strata's own prompt kernels (strata_pf_own)
-# and the FP16 path.  MMQ comparison builds come from the v0.2.15 tag.
+# llama.cpp's MMQ prompt kernels left upstream's tree in 0.2.16: every CUDA and HIP build compiles Strata's own prompt kernels (strata_pf_own)
+# and the FP16 path.  merge-228-mmq brings the v0.2.15 MMQ path back for CUDA as an opt-in build (the production series' prompt read, "48 of 48
+# layers" in place, STRATA_MMQ_DIRECT / STRATA_MMQ_GROUP_SORT): -DSTRATA_MMQ=ON (default OFF: an upstream build is unchanged), with the vendored
+# llama.cpp ggml-cuda in third_party/strata-ggml/ggml/src/ggml-cuda (the pin 3cf03257, byte for byte the v0.2.12 fetch).  Strata's own kernels
+# stay in strata_pf_own beside it; the prompt path picks per layer (prefill.cpp mmq_plan: MMQ where a tile exists, the fused / FP16 path elsewhere).
+option(STRATA_MMQ "Build llama.cpp's MMQ prompt kernels (CUDA only; strata_mmq beside strata_pf_own)" OFF)
+# Q4_K / Q5_K / Q5_1 / Q6_K MMQ (Unsloth's UD-Q4/Q5/Q6_K_XL experts) as libstrata_kq next to the engine, used when STRATA_MMQ_KQ=1.  Only read with STRATA_MMQ.
+option(STRATA_MMQ_KQUANTS "With STRATA_MMQ: build the K-quant MMQ library libstrata_kq (Q4_K / Q5_K / Q5_1 / Q6_K experts, STRATA_MMQ_KQ=1)" ON)
+# The pointer-table MMQ behind STRATA_MMQ_DIRECT=1 (resident experts read in place, src/prefill/moe_mmq_tab.cuh; ~37 MiB VRAM per GPU on sm_86).
+option(STRATA_MMQ_TAB "With STRATA_MMQ: build the pointer-table prompt MMQ for STRATA_MMQ_DIRECT=1 (CUDA; ~37 MiB VRAM per GPU)" OFF)
+# The Q5_0 MMQ instance (#296 OrcaRouter Q4_K_S; Unsloth v3.1's Q5_0 downs, with STRATA_MMQ_TAB also its pointer table, our 85277f09).
+option(STRATA_ORCA_Q4KS_MMQ "With STRATA_MMQ: build the GGML Q5_0 MMQ instance (OrcaRouter Q4_K_S, Unsloth v3.1 Q5_0 downs)" OFF)
+if(STRATA_MMQ AND (STRATA_ENABLE_HIP OR STRATA_HIP_GFX906 OR NOT STRATA_ENABLE_CUDA))
+  message(FATAL_ERROR "STRATA_MMQ: this tree restores the MMQ prompt path for CUDA only (STRATA_ENABLE_CUDA=ON, no HIP)")
+endif()
 # The community-made AMD changes (include/strata/core/amd_community.hpp): on by default.  This option is the build half of the one
 # switch STRATA_AMD_COMMUNITY_TUNING: OFF compiles the portable signed-byte dot for gfx1010 again (the SDWA sequence of #4855).
 # The rocBLAS tables are switched at run time (STRATA_AMD_COMMUNITY_TUNING=0).
@@ -180,6 +193,9 @@ option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
 # native-experts section far below, so a first configure registered four tests fewer than the second)
 option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
+if(STRATA_MMQ AND NOT STRATA_NATIVE_EXPERTS)
+  message(FATAL_ERROR "STRATA_MMQ requires STRATA_NATIVE_EXPERTS=ON (ggml-base for the MMQ sources)")
+endif()
 # Own-stack phase 2: the CPU expert pool's dot products, activation quantizers and the --mtp-q4 requantizer come from the Strata quant layer
 # (src/quant, no ggml-cpu in the pool) instead of ggml-cpu's type traits.  OFF keeps the ggml path, selectable for two releases.  Default ON on x86 (AVX /
 # AVX2 tiers) and on arm64 (the NEON tier: bit-exact against ggml-cpu's NEON dots, tests/quant/run_oracle.sh and pool_rows_bench on the Spark and the Mac,
@@ -678,6 +694,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(dense_mmq_notice_test PRIVATE include)
   add_test(NAME dense_mmq_notice_test COMMAND dense_mmq_notice_test)
 
+  # merge-228-mmq: the start-up line naming each expert layer's prompt path (MMQ / in place / fused / FP16; header-only, no GPU)
+  add_executable(expert_path_line_test tests/prefill/expert_path_line_test.cpp)
+  target_include_directories(expert_path_line_test PRIVATE include)
+  add_test(NAME expert_path_line_test COMMAND expert_path_line_test)
+
   # the opt-in fused-kernel switches a build without MMQ turns on by default, per backend (header-only, no GPU)
   add_executable(own_only_switches_test tests/prefill/own_only_switches_test.cpp)
   target_include_directories(own_only_switches_test PRIVATE include)
@@ -832,9 +853,9 @@ if(STRATA_NATIVE_EXPERTS)
     set(STRATA_BUILD_HY4_FLASH OFF)
   endif()
   # (the Hy4 GGUF engine needs no ggml: its CPU experts run on its own row kernels, src/hy4flash_gguf/cpu/own_rows*)
-  # ggml-base / ggml-cpu only where something links them: the tests (ggml as the oracle) and the ggml-cpu pool (STRATA_OWN_CPU_QUANT=OFF).
-  # A release engine (tests off, Strata's own pool) configures, builds and links no ggml; the ggml tools below exist only with it.
-  if(STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT)
+  # ggml-base / ggml-cpu only where something links them: the tests (ggml as the oracle), the ggml-cpu pool (STRATA_OWN_CPU_QUANT=OFF) and an MMQ
+  # build (STRATA_MMQ).  A release engine (tests off, Strata's own pool, no MMQ) configures, builds and links no ggml; the ggml tools below exist only with it.
+  if(STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT OR STRATA_MMQ)
     strata_ggml_configure_root()
   else()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)   # (what strata_ggml_configure_root sets for the whole project)
@@ -844,6 +865,9 @@ if(STRATA_NATIVE_EXPERTS)
   strata_quant_layer()
   if(STRATA_ENABLE_CUDA)
     strata_cuda_pf_own()   # Strata's own prompt kernels
+    if(STRATA_MMQ)
+      strata_cuda_mmq()    # merge-228-mmq: llama.cpp's MMQ beside them (strata_mmq, STRATA_PREFILL_MMQ=1)
+    endif()
     if(STRATA_BUILD_HY4_FLASH)
       include(cmake/hy4_flash_gguf.cmake)
     endif()
