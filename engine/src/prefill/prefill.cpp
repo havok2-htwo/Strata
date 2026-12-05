@@ -16,6 +16,7 @@
 #include "strata/prefill/dense_mmq_notice.hpp"
 #include "strata/prefill/own_only_line.hpp"
 #include "strata/prefill/own_only_switches.hpp"
+#include "strata/prefill/expert_path_line.hpp"
 #include "strata/prefill/stream_floor_rule.hpp"
 #include "strata/prefill/switch_point_rule.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -2239,6 +2240,14 @@ const MmqPlan& mmq_plan() {
                                  "%lld of %lld layers\n", (long long) nt, (long long) layers);
             strata::core::manifest::instance().path("prefill", "mmq-tier-sort", nt > 0, "STRATA_MMQ_TIER_SORT=1",
                                                     std::to_string(nt) + " of " + std::to_string(layers) + " layers");
+        }
+        if (layers > 0) {   // merge-228-mmq: the path the plan gives each expert layer, one line (expert_path_line.hpp)
+            std::vector<strata::prefill::ExpertPath> path((size_t) layers);
+            for (int64_t l = 0; l < layers; ++l) {
+                const size_t i = (size_t) l;
+                path[i] = strata::prefill::expert_path_of(on, p.wmma_only[i] != 0, p.layer[i] != 0, p.direct[i] != 0, p.fo[i] != 0);
+            }
+            std::fprintf(stderr, "%s\n", strata::prefill::expert_path_line(path, p.group_sort, mmq::built()).c_str());
         }
         return p;
     }();
