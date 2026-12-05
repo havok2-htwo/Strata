@@ -3863,7 +3863,7 @@ class StrataEngine:
                     est.note(list(ids) + out[:-1], est_chain, end=True)
                 except Exception:
                     pass
-            if (YIELD_BY_EST and est is not None and est_chain is not None and out and same and
+            if (YIELD_BY_EST and est is not None and est_chain is not None and out and self.gen == born and
                     est.gen == born):                   # STRATA_YIELD_BY_EST: its prompt was read to its end: the
                 try:                                    # engine's checkpoints in it (a max_tokens 1 warm-up's too)
                     r0 = self.last.get("reused") if isinstance(self.last, dict) else None
