@@ -2159,6 +2159,29 @@ const MmqPlan& mmq_plan() {
                 }();
                 (void) dense_mmq_said;
             }
+            {   // merge-228: the production series' expert-MMQ switches and the layers no prompt kernel takes, said once (the
+                // v0.2.12 l6 config sets STRATA_MMQ_DIRECT / _GROUP_SORT, which do nothing here; the UD-IQ4_XS v3.1 pack's 33
+                // Q5_0-down layers take the fused kernels through STRATA_PF_FUSED_Q50, on by default in this build (own_only_switches.hpp),
+                // and the FP16 path only when a config sets it to 0)
+                for (const char* k : {"STRATA_MMQ_DIRECT", "STRATA_MMQ_GROUP_SORT", "STRATA_MMQ_KQ"}) {
+                    const std::string t = strata::prefill::expert_mmq_notice(k, std::getenv(k));
+                    if (!t.empty()) std::fprintf(stderr, "%s\n", t.c_str());
+                }
+                if (lay.native) {
+                    long long fp16 = 0, q50 = 0, q8d = 0;
+                    for (int64_t l = 0; l < layers; ++l) {
+                        if (p.fo[(size_t) l] || p.wmma_only[(size_t) l]) continue;
+                        ++fp16;
+                        const int dt = lay.fmt[(size_t) l].d_type;
+                        if (dt == (int) strata::quant::Type::Q5_0) ++q50;
+                        if (dt == (int) strata::quant::Type::Q8_0) ++q8d;
+                    }
+                    auto env_one = [](const char* k) { const char* v = std::getenv(k); return v != nullptr && v[0] == '1'; };
+                    const std::string t = strata::prefill::fp16_expert_layers_notice(
+                        fp16, (long long) layers, q50, q8d, env_one("STRATA_PF_FUSED_Q50"), env_one("STRATA_PF_FUSED_Q8D"));
+                    if (!t.empty()) std::fprintf(stderr, "%s\n", t.c_str());
+                }
+            }
             std::string sw;
             for (const std::string& k : own_only_switches()) sw += (sw.empty() ? "" : " ") + k;
             if (mf) strata::core::manifest::instance().path("prefill", "own-only-build", true,

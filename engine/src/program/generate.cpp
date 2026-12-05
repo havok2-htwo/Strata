@@ -20370,21 +20370,36 @@ int main(int argc, char** argv) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                 // (v0.2.28: upstream's own stop rule, evict_for_ram (#5697 / #2253) - nothing when all that may go
                 // could not cover the need, no further than the memory that comes back - replaces gate_evict_to_fit)
-                const auto r = strata::core::evict_for_ram(
-                    [&] {
-                        mem = strata::core::sample_host_memory();
-                        return strata::core::conversation_memory_admit(
-                            mem ? std::optional<uint64_t>(mem->available) : std::nullopt, estimate, floor);
-                    },
-                    [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
-                    [&]() -> size_t {
-                        const size_t by = conversations.oldest_evictable_bytes();
-                        if (by == 0 || !conversations.evict_oldest()) return 0;
-                        return by;
-                    },
-                    conversations.slots(),
-                    (uint64_t) estimate > UINT64_MAX - floor ? UINT64_MAX : (uint64_t) estimate + floor,
-                    (uint64_t) conversations.evictable_bytes());
+                // (as upstream's park gate: the park pools' idle bytes and the C library's free heap go back before any
+                // eviction, and each eviction hands its segments back - the background spill writer finishes and its
+                // images are freed, then the pool's idle bytes go to the OS - or the reading never shows them and
+                // the no_progress rule stops after the first eviction)
+                auto admit = [&] {
+                    mem = strata::core::sample_host_memory();
+                    return strata::core::conversation_memory_admit(
+                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, estimate, floor);
+                };
+                fits = admit();
+                if (!fits && pools_budget.idle_bytes() > 0) { pools_budget.shrink((size_t) -1); fits = admit(); }
+                fits = fits || (strata::core::release_free_heap() && admit());
+                strata::core::EvictForRam r{};
+                r.fits = fits;
+                if (!fits)
+                    r = strata::core::evict_for_ram(
+                        admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                        [&]() -> size_t {
+                            const size_t by = conversations.oldest_evictable_bytes();
+                            if (by == 0 || !conversations.evict_oldest()) return 0;
+                            if (spill_writer) {   // (the victim went to the background writer: its memory is back once written)
+                                spill_writer->wait_idle();
+                                spill_reclaim();
+                            }
+                            if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                            return by;
+                        },
+                        conversations.slots(),
+                        (uint64_t) estimate > UINT64_MAX - floor ? UINT64_MAX : (uint64_t) estimate + floor,
+                        (uint64_t) conversations.evictable_bytes());
                 fits = r.fits;
                 if (!r.fits && (r.no_progress || r.cannot_help))
                     std::fprintf(stderr, "strata batch: slot %d: STRATA_GATE_EVICT: stopped after %zu eviction%s (%s; %zu "
@@ -20398,9 +20413,15 @@ int main(int argc, char** argv) {
                                  (long long) o.conversation_cache_min_free_mib);
             } else if (fits) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
-                mem = strata::core::sample_host_memory();
-                fits = strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                               estimate, floor);
+                auto admit = [&] {
+                    mem = strata::core::sample_host_memory();
+                    return strata::core::conversation_memory_admit(
+                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, estimate, floor);
+                };
+                // (no eviction without STRATA_GATE_EVICT; the park pools' idle bytes and the free heap still go back first)
+                fits = admit();
+                if (!fits && pools_budget.idle_bytes() > 0) { pools_budget.shrink((size_t) -1); fits = admit(); }
+                fits = fits || (strata::core::release_free_heap() && admit());
             }
             if (!fits) {
                 std::fprintf(stderr, "strata batch: slot %d's conversation is not parked (snapshot %zu MiB; budget %zu "
