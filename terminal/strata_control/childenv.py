@@ -22,13 +22,25 @@ DEVELOPER_SWITCH = "STRATA_BACKTRACE"
 ARENA_VAR = "MALLOC_ARENA_MAX"
 ARENA_VALUE = "2"
 M_ARENA_MAX = -8                                    # glibc's mallopt(3) parameter number
+#: StrataQ38FN: STRATA_ARENA_CAP=0 (off / no / false) leaves glibc's own arena count for the server AND its children (production's setup: its
+#: server never set the cap, and its engine runs with MALLOC_MMAP_THRESHOLD_/MALLOC_TRIM_THRESHOLD_ only). Unset or any other value: the cap.
+CAP_SWITCH = "STRATA_ARENA_CAP"
+
+
+def arena_cap_off(env=None) -> bool:
+    """STRATA_ARENA_CAP is 0 / off / no / false in `env` or in this process's environment."""
+    for source in (env, os.environ):
+        value = str((source or {}).get(CAP_SWITCH, "")).strip().lower()
+        if value in ("0", "off", "no", "false"):
+            return True
+    return False
 
 
 def arena_env(env: dict | None = None) -> dict:
     """`env` (this process's own environment when None) with MALLOC_ARENA_MAX=2 on Linux unless it is already there. Changes the dict it is
     given and returns it, so it fits where a child's environment is built. It acts on the CHILDREN: a process reads the variable once, at start."""
     target = os.environ if env is None else env
-    if sys.platform.startswith("linux") and ARENA_VAR not in target:
+    if sys.platform.startswith("linux") and ARENA_VAR not in target and not arena_cap_off(target):
         target[ARENA_VAR] = ARENA_VALUE
     return target
 
@@ -37,7 +49,7 @@ def limit_own_arenas() -> bool:
     """The same limit for THIS process, for a server that was started by hand (nothing set the variable before it began): glibc's
     mallopt(M_ARENA_MAX, 2) works while the process runs. False (and nothing done) when the variable was set at start, off Linux, or when the
     C library has no such call (musl)."""
-    if not sys.platform.startswith("linux") or ARENA_VAR in os.environ:
+    if not sys.platform.startswith("linux") or ARENA_VAR in os.environ or arena_cap_off():
         return False
     try:
         import ctypes

@@ -80,9 +80,55 @@ class WhereItIsSet(unittest.TestCase):
         server = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
         self.assertIn("child_env = arena_env(quiet_crash_env(os.environ.copy()))", runtime)      # host -> server
         self.assertIn("env=arena_env(os.environ.copy())", runtime)                                # launcher -> host
-        self.assertIn("env = arena_env(quiet_crash_env(dict(os.environ)))", server)               # server -> engine
+        self.assertIn("env = arena_env(env)", server)                                             # server -> engine (unless the config owns malloc)
         self.assertIn("limit_own_arenas()", runtime)
         self.assertIn("limit_own_arenas()", server)
+
+
+
+class CapSwitch(unittest.TestCase):
+    """StrataQ38FN: STRATA_ARENA_CAP=0 keeps production's allocator setup (no cap for server or engine)."""
+
+    def test_switch_off_leaves_the_child_alone(self):
+        for value in ("0", "off", "no", "false"):
+            self.assertNotIn("MALLOC_ARENA_MAX", childenv.arena_env({"STRATA_ARENA_CAP": value}))
+
+    @unittest.skipUnless(LINUX, "Linux only")
+    def test_other_values_keep_the_cap(self):
+        self.assertEqual(childenv.arena_env({"STRATA_ARENA_CAP": "1"})["MALLOC_ARENA_MAX"], "2")
+
+    def test_switch_off_leaves_this_process_alone(self):
+        with mock.patch.dict(os.environ, {"STRATA_ARENA_CAP": "0"}):
+            os.environ.pop("MALLOC_ARENA_MAX", None)
+            self.assertFalse(childenv.limit_own_arenas())
+
+
+class ConfigOwnsMalloc(unittest.TestCase):
+    """StrataQ38FN: a config whose env tunes MALLOC_* gets no arena cap added for its engine."""
+
+    def setUp(self):
+        from serve import server
+        self.server = server
+        self.saved = os.environ.pop("MALLOC_ARENA_MAX", None)
+
+    def tearDown(self):
+        if self.saved is not None:
+            os.environ["MALLOC_ARENA_MAX"] = self.saved
+
+    def test_config_with_malloc_tuning_gets_no_cap(self):
+        env = self.server.child_env({"env": {"MALLOC_MMAP_THRESHOLD_": "1048576"}})
+        self.assertNotIn("MALLOC_ARENA_MAX", env)
+        self.assertEqual(env["MALLOC_MMAP_THRESHOLD_"], "1048576")
+
+    @unittest.skipUnless(LINUX, "Linux only")
+    def test_config_without_it_keeps_the_cap(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_ARENA_CAP", None)
+            self.assertEqual(self.server.child_env({})["MALLOC_ARENA_MAX"], "2")
+
+    def test_config_can_still_name_the_cap(self):
+        env = self.server.child_env({"env": {"MALLOC_ARENA_MAX": "4", "MALLOC_TRIM_THRESHOLD_": "1"}})
+        self.assertEqual(env["MALLOC_ARENA_MAX"], "4")
 
 
 if __name__ == "__main__":

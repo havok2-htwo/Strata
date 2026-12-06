@@ -5666,7 +5666,13 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
 def child_env(cfg: dict, *, offline: bool = False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
-    env = arena_env(quiet_crash_env(dict(os.environ)))   # no debugger on a user's machine (ggml's abort path forks gdb); glibc arenas capped (strata_control/childenv.py)
+    cfg_env = cfg.get("env") or {}
+    # StrataQ38FN: a config that tunes glibc's allocator itself (any MALLOC_* in its env, as production's MALLOC_MMAP/TRIM_THRESHOLD_) owns it:
+    # no arena cap is added beside it (production's engine runs with glibc's own arena count); STRATA_ARENA_CAP=0 does the same for any config.
+    owns_malloc = any(str(k).startswith("MALLOC_") for k in cfg_env)
+    env = quiet_crash_env(dict(os.environ))          # no debugger on a user's machine (ggml's abort path forks gdb)
+    if not owns_malloc:
+        env = arena_env(env)                         # glibc arenas capped (strata_control/childenv.py)
     if gpu_all_off(cfg):                             # every card Off: the engine sees none (a CPU engine runs; the others say so at start)
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["HIP_VISIBLE_DEVICES"] = ""
