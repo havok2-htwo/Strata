@@ -2324,6 +2324,17 @@ __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
                        d * (float) (int8_t) ((q >> 16) & 255u), d * (float) (int8_t) (q >> 24));
 }
 
+// A token's sum of squares in the Q8_0 reads' down kernels, its operations pinned: written as
+// `ssp += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w`, nvcc contracted it into FMAs differently in each T
+// instantiation, so a token's RMS - and through lo's int8 codes its mixed row - depended on how many tokens shared the
+// read (one token alone vs the same token in a window of 2-8: ssg 693.059937 vs 693.059875, 699 of 2560 mixed values
+// one ulp apart).  A verify window's width follows the batch's timing, so under concurrent load greedy replies changed
+// from one server start to the next.  __fmul_rn / __fadd_rn are never contracted: every T computes the same bits.
+__device__ __forceinline__ float q8_ss_add(float acc, float4 r) {
+    const float q = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(r.x, r.x), __fmul_rn(r.y, r.y)), __fmul_rn(r.z, r.z)), __fmul_rn(r.w, r.w));
+    return __fadd_rn(acc, q);
+}
+
 template <int T>
 __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     __shared__ __align__(16) float xs[T][Q8_KC];
@@ -2366,7 +2377,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            ssp[k] = q8_ss_add(ssp[k], r);
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
@@ -2723,7 +2734,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
                 const float4 g = gn[k];
-                ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+                ssp[k] = q8_ss_add(ssp[k], r);
                 *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
             }
         }
@@ -2741,7 +2752,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            ssp[k] = q8_ss_add(ssp[k], r);
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
@@ -2835,7 +2846,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            ssp[k] = q8_ss_add(ssp[k], r);
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
@@ -3203,7 +3214,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_down_q8_sm70_v2_
                 r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            ssp[k] = q8_ss_add(ssp[k], r);
             *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
