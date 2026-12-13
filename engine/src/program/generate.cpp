@@ -758,17 +758,29 @@ bool slot_park_env() {
 // STRATA_SLOT_PARK_DRAFTLESS=1 (off by default): an idle batch slot that holds no draft K/V of its own (--mtp without
 // --batch-mtp, as on a layer split's pipelined groups or a single GPU run without it, or DFlash2 slot drafts) is
 // parked before its overwrite all the same, as an image marked draftless - the image STRATA_SLOT_PARK parks.  Restored,
-// the drafter's K/V below it stays as it was, as after a slot's give-back: drafts may differ, tokens never.  Without
+// the drafter's K/V below it stays as it was, as after a slot's give-back: its drafts for that conversation are poorer
+// (the verifier decides every token as without them; greedy and exact-match acceptance keep the same tokens).  Without
 // the switch such a slot is overwritten unparked ("no per-slot draft K/V without --batch-mtp"), and the next turn of
 // its conversation reads it again from the last copy the cache still holds - for an agent on a busy server, often
-// from token 0.  A parked conversation lent by STRATA_PARK_BORROW is restored without the draft layer when it is
-// draftless (always, switch or not: before it, one GPU parked no draftless image)
+// from token 0.  A draftless image is only made where it saves a real read: not when a parked copy WITH draft K/V
+// holds all but at most STRATA_SLOT_PARK_DRAFTLESS_GAP tokens (default 8192) of the slot's conversation - that copy
+// and a short read keep the drafter right - and not beside STRATA_SLOT_PARK (its captures park those slots; its
+// misses are give-backs and branches, whose park here would be a synchronous copy of a duplicate).  A parked
+// conversation lent by STRATA_PARK_BORROW is restored without the draft layer when it is draftless (always, switch
+// or not: before it, one GPU parked no draftless image)
 bool slot_park_draftless_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SLOT_PARK_DRAFTLESS");
-        return v && v[0] != '0';
+        return v && v[0] != '\0' && v[0] != '0';
     }();
     return on;
+}
+int64_t slot_park_draftless_gap() {
+    static const int64_t n = [] {
+        const char* v = std::getenv("STRATA_SLOT_PARK_DRAFTLESS_GAP");
+        return v && v[0] != '\0' ? std::max<int64_t>(0, std::atoll(v)) : int64_t{8192};
+    }();
+    return n;
 }
 bool slot_park_verify_env() {
     static const bool on = [] {
@@ -16058,10 +16070,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: STRATA_CONV_MMAP: parked K/V segments and checkpoint state of 64 KiB "
                                  "or more are mapped one by one and unmapped when freed (an eviction returns its RAM "
                                  "to the kernel at once)\n");
-        if (slot_park_draftless_env() && use_mtp && o.batch > 0)
+        if (slot_park_draftless_env() && use_mtp && o.batch > 0 && (!batch_mtp || batch_df2) && !slot_park_env())
             std::fprintf(stderr, "strata serve: STRATA_SLOT_PARK_DRAFTLESS: a batch slot without draft K/V of its own is "
-                                 "parked before its overwrite, marked draftless (restored without the draft layer: drafts "
-                                 "may differ, tokens never)\n");
+                                 "parked before its overwrite, marked draftless (restored without the draft layer), unless "
+                                 "a parked copy with draft K/V holds all but %lld of its tokens\n",
+                         (long long) slot_park_draftless_gap());
         if (gate_evict_env())
             std::fprintf(stderr, "strata serve: STRATA_GATE_EVICT: a batch slot's capture evicts to fit the RAM floor "
                                  "(upstream's evict_for_ram rule; the park gates use it always since v0.2.28)\n");
@@ -19674,11 +19687,22 @@ int main(int argc, char** argv) {
             return;
 #endif
             // no draft K/V of its own: an image without it restores beside the drafter only marked draftless
-            // (STRATA_SLOT_PARK_DRAFTLESS); without the switch the slot is overwritten as before
-            if (use_mtp && !batch_mtp && !slot_park_draftless_env()) {
+            // (STRATA_SLOT_PARK_DRAFTLESS, not beside STRATA_SLOT_PARK); without the switch the slot is overwritten as before
+            const bool draftless_park = use_mtp && !batch_mtp && slot_park_draftless_env() && !slot_park_instead;
+            if (use_mtp && !batch_mtp && !draftless_park) {
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (its %zu tokens "
                                      "have no per-slot draft K/V without --batch-mtp)\n", b, sl.ids.size());
                 return;
+            }
+            if (draftless_park) {   // a copy with draft K/V close behind it wins: a short read, and the drafter stays right
+                const auto m = conversations.best(sl.ids, {}, sl.cvec);
+                const strata::core::SavedConversation* e = m.tokens > 0 ? conversations.find(m.serial) : nullptr;
+                if (e != nullptr && !e->draftless && (int64_t) sl.ids.size() - m.tokens <= slot_park_draftless_gap()) {
+                    std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked "
+                                         "copy with draft K/V holds %lld of its %zu tokens)\n",
+                                 b, (long long) m.tokens, sl.ids.size());
+                    return;
+                }
             }
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (device sync "
