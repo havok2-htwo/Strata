@@ -16629,7 +16629,8 @@ int main(int argc, char** argv) {
                         image.stage_images.push_back(std::move(part));
                     }
                 }
-                // (before the RAM floor's spill_put below, which writes the image to the SSD tier with its marks)
+                // (before the RAM floor's spill_put below: its spill_ready refuses a draftless image, which a session file
+                // cannot mark, so such an image is dropped there; STRATA_CONV_TIER_DIR gets it through the cache's evictions)
                 if (src.draftless) image.draftless = true;   // (restored and validated without the draft layer)
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
